@@ -1,0 +1,96 @@
+pdf_cut_pipeline/
+├── run_pipeline.py        # Оркестратор: запускает этапы в нужном порядке
+├── llm_backend.py         # VLLMChatBackend, OpenAIChatBackend, парсинг JSON, дедупликация BibTeX
+├── ocr_pdf.py             # Извлечение текстового слоя или Tesseract OCR + файловый/страничный кэш текста
+├── classify.py            # Этап 1: классификация PDF по типам изданий
+├── toc_extractor.py       # Этап 2a: поиск offset и извлечение оглавления + BibTeX тома/статей
+├── whole_doc.py           # Этап 2b: обработка неделимых изданий (монография, учебник и т.д.)
+├── splitter.py            # Этап 3: нарезка PDF по manifest + сборка index.csv / bibliography.md / .bib
+└── state_store.py         # Работа с общим состоянием и кэшем на диске
+
+
+Run
+
+export \
+  LLM_BACKEND="vllm" \
+  HF_HUB_CACHE="/scratch/project_2020854/cache/hf_cache/hub" \
+  HF_HOME="/scratch/project_2020854/cache/hf_cache" \
+  PDF_INPUT_DIR="/scratch/project_2020854/raw_pdfs" \
+  PDF_OUT_DIR="/scratch/project_2020854/processed_pdfs" \
+  PDF_STATE_DIR="/projappl/project_2020854/pdf_cut_pipeline/.pipeline_state" \
+  LLM_MODEL="Qwen/Qwen3.8-27B" \
+  PDF_ABBR_MAP_FILE="/projappl/project_2020854/pdf_cut_pipeline/abbr_map.json"
+
+env | grep -E '^(LLM_|HF_|PDF_)'
+
+python3 run_pipeline.py
+_________
+
+Задайте переменные окружения HF_HOME или HF_HUB_CACHE (и при необходимости TORCH_HOME / VLLM_CACHE_ROOT) в сторону директории на разделе с большим запасом места, например:
+export HF_HOME=/путь/к/большому/диску/hf_cache
+
+
+Не устанавливайте torch и vllm через pip в это окружение — их предоставляет модуль python-vllm.
+
+module load python-vllm		# before venv creation
+python3 --version		# 3.12
+
+python3 -m venv --system-site-packages /scratch/project_2020854/venvs/<venv_name>
+source /scratch/project_2020854/venvs/<venv_name>/bin/activate
+cat /scratch/project_2020854/venvs/<venv_name>/pyvenv.cfg
+
+python3 -m pip install --upgrade pip
+python3 -m pip install --no-cache-dir pypdf pypdfium2 pytesseract pillow openai
+
+python3 -c "import torch, vllm, PIL.Image; print('OK:', vllm.__version__, 'CUDA:', torch.cuda.is_available(), 'GPUs:', torch.cuda.device_count())"
+
+deactivate 2>/dev/null || true
+
+-____
+
+
+['BeamSearchParams', 'RepetitionDetectionParams', 'SamplingParams', 'StructuredOutputsConfig', 'StructuredOutputsParams']
+
+
+StructuredOutputsParams: (
+json: str | dict | None = None, 
+regex: str | None = None, 
+choice: list[str] | None = None, 
+grammar: str | None = None, 
+json_object: bool | None = None, 
+disable_any_whitespace: bool = False, 
+disable_additional_properties: bool = False, 
+whitespace_pattern: str | None = None, 
+structural_tag: str | None = None) -> None
+
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+AttributeError: type object 'SamplingParams' has no attribute '__dataclass_fields__'
+_____
+
+ModuleNotFoundError: No module named 'cutlass.cute'
+
+Тот пакет называется nvidia-cutlass-dsl, а не nvidia-cutlass, и именно он даёт import cutlass с подмодулем cute. Ставить его я не советую: версия должна подходить к той, что ожидает FlashInfer в контейнере
+
+Это дефект контейнера python-vllm (FlashInfer есть, а его зависимости нет). Стоит коротко сообщить на servicedesk@csc.fi, приложив строку ModuleNotFoundError: No module named 'cutlass' и версию модуля 0.29.0. Тогда они исправят образ, и другие пользователи Qwen3.5/3.8 не наткнутся на то же.
+_____
+
+[hf.py:547] Detected the chat template content format to be 'openai'. You can set `--chat-template-content-format` to override this.
+_____
+
+Jupyter terminal:
+
+echo $VIRTUAL_ENV
+which python; python --version
+python -c "import vllm, torch; print(vllm.__version__, torch.__version__, torch.cuda.is_available())"
+pip list 2>/dev/null | grep -i -E "vllm|torch|jupyter|ipykernel|pymupdf"
+nvidia-smi -L
+
+_________
+
+Альтернатива tesseract
+Не трогая torch и vllm — проверьте через --dry-run, доступен ли  easyocr или rapidocr-onnxruntime для aarch64 / Python 3.12:
+
+python3 -c "import torch; print('torch:', torch.__version__, 'cuda:', torch.cuda.is_available())"
+python3 -m pip install --dry-run --no-deps easyocr 2>&1 | tail -n 15 || true
+python3 -m pip install --dry-run --no-deps rapidocr-onnxruntime 2>&1 | tail -n 15 || true
