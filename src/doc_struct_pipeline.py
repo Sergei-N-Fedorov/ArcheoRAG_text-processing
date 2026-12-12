@@ -79,18 +79,18 @@ def med(values, default=None):
 # Stage 1: layout detection
 # ----------------------------------------------------------------------------
 
-def stage_layout(pdf, work, dpi=200, threshold=0.4):
-    import pypdfium2 as pdfium
-    import torch
-    from transformers import RTDetrImageProcessor, RTDetrV2ForObjectDetection
+import pypdfium2 as pdfium
+import torch
+from transformers import RTDetrImageProcessor, RTDetrV2ForObjectDetection
 
-    # Docling layout model (DocLayNet classes incl. Section-header, Footnote...), loaded directly
-    name = "docling-project/docling-layout-heron"
-    device = "cuda" if torch.cuda.is_available() else "cpu"
-    processor = RTDetrImageProcessor.from_pretrained(name)
-    model = RTDetrV2ForObjectDetection.from_pretrained(name).to(device).eval()
-    print("Model config: block labels: ", model.config.id2label)
+# Docling layout model (DocLayNet classes incl. Section-header, Footnote...), loaded directly
+name = "docling-project/docling-layout-heron"
+device = "cuda" if torch.cuda.is_available() else "cpu"
+processor = RTDetrImageProcessor.from_pretrained(name)
+model = RTDetrV2ForObjectDetection.from_pretrained(name).to(device).eval()
+print("Model config: block labels: ", model.config.id2label)
 
+def stage_layout(pdf, work, dpi=200, threshold=0.3):
     (work / "pages").mkdir(parents=True, exist_ok=True)
     (work / "layout").mkdir(parents=True, exist_ok=True)
     doc = pdfium.PdfDocument(str(pdf))
@@ -196,8 +196,11 @@ def ocr_region(api, img, bbox, dpi, pad=4):
         return []
     lines, cur = [], []
     while True:
-        ch = ri.GetUTF8Text(RIL.SYMBOL)
-        box = ri.BoundingBox(RIL.SYMBOL)
+        try:
+            ch = ri.GetUTF8Text(RIL.SYMBOL)
+            box = ri.BoundingBox(RIL.SYMBOL)
+        except RuntimeError:                      # symbol without text: skip it
+            ch, box = None, None
         if ri.IsAtBeginningOf(RIL.TEXTLINE) and cur:
             lines.append(finish_line(cur, ink, (l, t), dpi))
             cur = []
@@ -240,7 +243,11 @@ def stage_ocr(work, lang="rus", tessdata=None):
             img = Image.open(work / "pages" / f"{lp.stem}.png").convert("L")
             for reg in page["regions"]:
                 if reg["label"] in OCR_LABELS:
-                    reg["lines"] = ocr_region(api, img, reg["bbox"], page["dpi"])
+                    try:
+                        reg["lines"] = ocr_region(api, img, reg["bbox"], page["dpi"])
+                    except RuntimeError as e:
+                        print(f"ocr: page {page['page']} region {reg['bbox']} failed: {e}")
+                        reg["lines"] = []
             write_json(out, page)
             print(f"ocr: page {page['page']}")
 
@@ -260,19 +267,44 @@ def join_lines(texts):
     return out
 
 
-def split_paragraphs(lines):
-    """Start a new paragraph at lines with a first-line indent."""
-    x0 = min(l["bbox"][0] for l in lines)
+FN_START = re.compile(r"^(<sup>|[*†‡])")           # a footnote line starting with a marker
+SHORT_FILL = 0.75                                  # last line shorter than 75% of the text width = "short"
+
+
+def region_margins(pg, reg):
+    """Left/right text margins from regions that overlap this one horizontally (same column).
+    Left: regions with the same label. Right: same label or body text, whichever reaches further,
+    so a short footnote block still gets the real column width."""
+    l0, r0 = reg["bbox"][0], reg["bbox"][2]
+    xs0, xs1, body1 = [], [], []
+    for o in pg["regions"]:
+        if o["label"] not in (reg["label"], "text") or not o.get("lines"):
+            continue
+        ov = min(r0, o["bbox"][2]) - max(l0, o["bbox"][0])
+        if ov > 0.5 * min(r0 - l0, o["bbox"][2] - o["bbox"][0]):
+            if o["label"] == reg["label"]:
+                xs0 += [l["bbox"][0] for l in o["lines"]]
+                xs1 += [l["bbox"][2] for l in o["lines"]]
+            if o["label"] == "text":
+                body1 += [l["bbox"][2] for l in o["lines"]]
+    right = max(float(np.percentile(xs1, 90)), float(np.percentile(body1, 90)) if body1 else 0.0)
+    return float(np.percentile(xs0, 10)), right
+
+
+def split_paragraphs(lines, left, footnote=False):
+    """Start a new paragraph (or footnote) at lines with a first-line indent
+    (footnotes: also at lines starting with a marker)."""
     groups = [[lines[0]]]
     for l in lines[1:]:
-        if l["bbox"][0] - x0 > 0.8 * l["ref_h"]:
+        new = l["bbox"][0] - left > 0.8 * l["ref_h"] or (footnote and FN_START.match(l["text"]))
+        if new:
             groups.append([l])
         else:
             groups[-1].append(l)
     return groups
 
 
-def build_block(page, reg, btype, lines, body_stroke):
+def build_block(page, reg, btype, lines, body_stroke, margins=None):
     lines = [l for l in lines if l["text"].strip()]
     b = {"page": page["page"], "type": btype, "label": reg["label"], "score": reg["score"],
          "bbox": reg["bbox"], "text": "", "font_size_pt": None,
@@ -282,6 +314,12 @@ def build_block(page, reg, btype, lines, body_stroke):
     b["bbox"] = [min(l["bbox"][0] for l in lines), min(l["bbox"][1] for l in lines),
                  max(l["bbox"][2] for l in lines), max(l["bbox"][3] for l in lines)]
     b["text"] = join_lines([l["text"] for l in lines])
+    if margins and btype in ("paragraph", "footnote", "list_item"):
+            left, right = margins
+            first, last = lines[0], lines[-1]
+            b["indent"] = bool(first["bbox"][0] - left > 0.8 * first["ref_h"])     # red line
+            b["last_line_fill"] = round(min((last["bbox"][2] - left) / max(right - left, 1), 1.0), 2)
+            b["last_line_short"] = b["last_line_fill"] < SHORT_FILL
     b["font_size_pt"] = round(med([l["size_pt"] for l in lines]), 1)
     stroke = med([l["stroke"] for l in lines])
     b["bold"] = bool(stroke and body_stroke and stroke > 1.25 * body_stroke)
@@ -355,14 +393,17 @@ def stage_structure(work):
         for reg in pg["regions"]:
             btype = TYPE_MAP.get(reg["label"], "other")
             lines = reg.get("lines", [])
-            groups = split_paragraphs(lines) if (btype == "paragraph" and lines) else [lines]
+            margins = region_margins(pg, reg) if lines else None
+            if lines and btype in ("paragraph", "footnote"):
+                groups = split_paragraphs(lines, margins[0], btype == "footnote")
+            else:
+                groups = [lines]
             for g in groups:
-                blocks.append(build_block(pg, reg, btype, g, body_stroke))
+                blocks.append(build_block(pg, reg, btype, g, body_stroke, margins))
         assign_columns_and_lines(blocks, pg["width"])
         all_blocks.extend(blocks)
 
     # Identify abstracts
-    
     in_abs = False
     for b in all_blocks:
         if b["type"] in ("heading", "title"):

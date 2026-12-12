@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blocks.json (from docpipeline.py) -> Markdown.
+"""blocks.json (from doc_struct_pipeline.py) -> Markdown.
 
 Modes:
   pages : one section per page, "Start of page N" separators, running headers kept,
@@ -21,7 +21,9 @@ import re
 from collections import defaultdict
 
 SUP_RE = re.compile(r"<sup>(.*?)</sup>")
-TERMINATORS = ".!?…»”“\""                 # a paragraph ending with one of these is considered complete
+# Abbreviations after which a sentence usually continues (single letters are handled separately)
+ABBREV = {"тыс", "млн", "млрд", "руб", "коп", "рис", "табл", "см", "ср", "напр", "стр",
+          "гг", "вв", "акад", "проф", "им", "ул", "др", "пр"}
 RUNNING = {"header_footer", "page_number"}
 HEADINGS = {"title", "heading", "abstract_heading"}
 MERGEABLE = {"paragraph", "abstract"}
@@ -32,9 +34,10 @@ def plain(text):
 
 
 def glue(a, b):
-    """Join two text pieces; remove a hyphen left by a line/column/page break."""
-    if re.search(r"\w-$", a) and b[:1].islower():
-        return a[:-1] + b
+    """Join two text pieces. A trailing hyphen is dropped if the next piece is lowercase
+    (word break), kept without a space otherwise (Санкт-/Петербург); else a space."""
+    if a.endswith("-") and re.search(r"\w-$", a):
+        return a[:-1] + b if b[:1].islower() else a + b
     return a + " " + b
 
 
@@ -90,14 +93,48 @@ def heading_level(b, levels):
     return min((lv or 1) + 1, 6)             # H1 is reserved for the document title
 
 
-def can_merge(par, block):
-    prev = plain(par["text"]).rstrip()
-    return (block["type"] in MERGEABLE and prev and prev[-1] not in TERMINATORS
-            and block["text"].lstrip()[:1].islower())
+def sentence_complete(text):
+    """True if the text ends like a finished sentence: .!?… (optionally followed by
+    closing quotes/brackets and/or a footnote mark) or a closing ]. Abbreviations
+    (one-letter words and a short list) with a final dot do not count as an ending."""
+    t = re.sub(r"<sup>.*?</sup>", "", text)
+    t = re.sub(r"<[^>]+>", "", t).rstrip()
+    if re.search(r"(?:^|[\s(\[«\"“.])\w\.$", t):        # "т. е.", "И. И.", "в 1998 г."
+        return False
+    m = re.search(r"(\w+)\.$", t)
+    if m and m.group(1).lower() in ABBREV:
+        return False
+    return bool(re.search(r"([.!?…][\"»”'’)\]]*|\])$", t))
+
+
+def starts_lower(text):
+    """Next block starts like a continuation (lowercase letter, not an enumerator like 'а)')."""
+    t = re.sub(r"<[^>]+>", "", text).lstrip()
+    return t[:1].islower() and not re.match(r"[^\W\d_]\)", t)
+
+
+def should_merge(par, b, use_indent):
+    """Decide whether block b continues the open paragraph par. Leans towards merging."""
+    if b["type"] not in MERGEABLE or re.match(r"\s*[^\W\d_]\)|\s*\d+[.)]\s", b["text"]):
+        return False                                      # not mergeable, or an enumerator "а)" / "1."
+    complete = sentence_complete(par["text"])
+    indent, short = b.get("indent"), par.get("last_short")
+    if starts_lower(b["text"]):
+        if re.search(r"\w-$", par["text"]):
+            return True                                   # word split across blocks
+        return not (complete and indent is True)          # red line after a finished sentence
+    if indent is True or short is True:
+        return False                                      # red line, or previous paragraph ended short
+    if use_indent and indent is False and short is False:
+        return True                                       # no red line after a full-width last line
+    return not complete                                   # unfinished sentence, no layout evidence
 
 
 def build(blocks, mode, levels, keep_running):
     notes = collect_footnotes(blocks)
+    # Does this document mark paragraphs with a red line? If not, the indent signal is useless.
+    known = [b["indent"] for b in blocks if b["type"] == "paragraph" and b.get("indent") is not None]
+    use_indent = bool(known) and sum(known) / len(known) >= 0.5
     by_page = defaultdict(list)
     for b in blocks:
         by_page[b["page"]].append(b)
@@ -128,11 +165,12 @@ def build(blocks, mode, levels, keep_running):
             elif t == "list_item":
                 elems.append({"kind": "list", "text": b["text"], "notes": nts})
                 open_par = None
-            elif mode == "doc" and open_par and can_merge(open_par, b):
+            elif mode == "doc" and open_par and should_merge(open_par, b, use_indent):
                 open_par["text"] = glue(open_par["text"], b["text"])
                 open_par["notes"] += nts
+                open_par["last_short"] = b.get("last_line_short")
             else:
-                el = {"kind": "par", "text": b["text"], "notes": nts}
+                el = {"kind": "par", "text": b["text"], "notes": nts, "last_short": b.get("last_line_short")}
                 elems.append(el)
                 open_par = el if t in MERGEABLE else None
         orphans = [e for e in notes.get(page, []) if not e[2]]
@@ -195,6 +233,7 @@ if __name__ == "__main__":
     ap.add_argument("--footnotes", choices=["details", "md"], default="details")
     ap.add_argument("--levels", choices=["auto", "style", "numbering"], default="auto",
                     help="which heading level estimate to use")
+    # drop-running: are the footers/headers dropped? Yes = true (no headers), no = false (keep headers)
     ap.add_argument("--drop-running", action="store_true",
                     help="pages mode: also drop headers/footers/page numbers")
     ap.add_argument("--page-format", default="Start of page {n}")
