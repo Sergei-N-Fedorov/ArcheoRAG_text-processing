@@ -12,8 +12,13 @@ Usage (each stage reads the files written by the previous one):
   python doc_struct_pipeline.py all       book.pdf --work out/book
 
 Colab setup:
-  !apt-get -qq install tesseract-ocr tesseract-ocr-rus libtesseract-dev libleptonica-dev
-  !pip -q install docling docling-ibm-models tesserocr pypdfium2 opencv-python-headless
+!apt-get -qq install tesseract-ocr tesseract-ocr-rus libtesseract-dev libleptonica-dev
+#!pip -q install docling docling-ibm-models 
+!pip -q install tesserocr pypdfium2 opencv-python-headless
+
+Check language data
+!apt-get -qq install tesseract-ocr-rus
+!find / -name "rus.traineddata" 2>/dev/null
 """
 import argparse
 import json
@@ -74,33 +79,39 @@ def med(values, default=None):
 # Stage 1: layout detection
 # ----------------------------------------------------------------------------
 
-def stage_layout(pdf, work, dpi=200):
+def stage_layout(pdf, work, dpi=200, threshold=0.4):
     import pypdfium2 as pdfium
     import torch
-    from huggingface_hub import snapshot_download
-    from docling_ibm_models.layoutmodel.layout_predictor import LayoutPredictor
+    from transformers import RTDetrImageProcessor, RTDetrV2ForObjectDetection
 
-    # Layout model used by Docling (DocLayNet classes incl. Section-header, Footnote...)
-    # NOTE: LayoutPredictor API / model repo name may differ between Docling versions.
-    model_dir = snapshot_download("docling-project/docling-layout-heron")
+    # Docling layout model (DocLayNet classes incl. Section-header, Footnote...), loaded directly
+    name = "docling-project/docling-layout-heron"
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    predictor = LayoutPredictor(model_dir, device=device, num_threads=2)
+    processor = RTDetrImageProcessor.from_pretrained(name)
+    model = RTDetrV2ForObjectDetection.from_pretrained(name).to(device).eval()
+    print("Model config: block labels: ", model.config.id2label)
 
     (work / "pages").mkdir(parents=True, exist_ok=True)
     (work / "layout").mkdir(parents=True, exist_ok=True)
     doc = pdfium.PdfDocument(str(pdf))
     for i in range(len(doc)):
         img = doc[i].render(scale=dpi / 72).to_pil().convert("RGB")
-        name = f"{i + 1:05d}"
-        img.save(work / "pages" / f"{name}.png")
-        regions = []
-        for p in predictor.predict(img):
-            regions.append({
-                "label": p["label"].lower().replace(" ", "-"),
-                "bbox": [round(float(p[k]), 1) for k in ("l", "t", "r", "b")],
-                "score": round(float(p["confidence"]), 3),
-            })
-        write_json(work / "layout" / f"{name}.json",
+        stem = f"{i + 1:05d}"
+        img.save(work / "pages" / f"{stem}.png")
+
+        with torch.no_grad():
+            inputs = processor(images=[img], return_tensors="pt").to(device)
+            outputs = model(**inputs)
+        res = processor.post_process_object_detection(
+            outputs, target_sizes=torch.tensor([img.size[::-1]]), threshold=threshold)[0]
+
+        regions = [{
+            "label": model.config.id2label[int(lab)].lower().replace(" ", "-"),
+            "bbox": [round(float(v), 1) for v in box.tolist()],   # x0, y0, x1, y1
+            "score": round(float(s), 3),
+        } for s, lab, box in zip(res["scores"], res["labels"], res["boxes"])]
+
+        write_json(work / "layout" / f"{stem}.json",
                    {"page": i + 1, "width": img.width, "height": img.height,
                     "dpi": dpi, "regions": regions})
         print(f"layout: page {i + 1}/{len(doc)}: {len(regions)} regions")
@@ -199,17 +210,38 @@ def ocr_region(api, img, bbox, dpi, pad=4):
     return lines
 
 
-def stage_ocr(work, lang="rus"):
+def find_tessdata(lang):
+    """Locate the tessdata folder that contains the first requested language."""
+    import glob, os
+    first = lang.split("+")[0]
+    env = os.environ.get("TESSDATA_PREFIX")
+    # (in Colab: /usr/share/tesseract-ocr/5/tessdata/rus.traineddata)
+    cands = ([env, os.path.join(env, "tessdata")] if env else []) \
+        + glob.glob("/usr/share/tesseract-ocr/*/tessdata") \
+        + ["/usr/share/tessdata", "/usr/local/share/tessdata"]
+    for p in cands:
+        if os.path.exists(os.path.join(p, first + ".traineddata")):
+            return p
+    raise RuntimeError(f"{first}.traineddata not found; install tesseract-ocr-{first} "
+                       f"or pass the folder explicitly")
+
+
+def stage_ocr(work, lang="rus", tessdata=None):
     from tesserocr import PyTessBaseAPI, PSM
     (work / "ocr").mkdir(exist_ok=True)
-    with PyTessBaseAPI(lang=lang, psm=PSM.SINGLE_BLOCK) as api:
+    tessdata = tessdata or find_tessdata(lang)
+    print("tessdata:", tessdata)
+    with PyTessBaseAPI(path=tessdata, lang=lang, psm=PSM.SINGLE_BLOCK) as api:
         for lp in sorted((work / "layout").glob("*.json")):
+            out = work / "ocr" / lp.name
+            if out.exists():                      # resume after an interrupted run
+                continue
             page = read_json(lp)
             img = Image.open(work / "pages" / f"{lp.stem}.png").convert("L")
             for reg in page["regions"]:
                 if reg["label"] in OCR_LABELS:
                     reg["lines"] = ocr_region(api, img, reg["bbox"], page["dpi"])
-            write_json(work / "ocr" / lp.name, page)
+            write_json(out, page)
             print(f"ocr: page {page['page']}")
 
 
