@@ -75,6 +75,7 @@ def med(values, default=None):
     return st.median(values) if values else default
 
 
+
 # ----------------------------------------------------------------------------
 # Stage 1: layout detection
 # ----------------------------------------------------------------------------
