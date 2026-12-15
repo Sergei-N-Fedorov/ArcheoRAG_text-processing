@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""blocks.json (from doc_struct_pipeline.py) -> Markdown.
+"""blocks.json (from docpipeline.py) -> Markdown.
 
 Modes:
   pages : one section per page, "Start of page N" separators, running headers kept,
@@ -233,14 +233,14 @@ if __name__ == "__main__":
     ap.add_argument("--footnotes", choices=["details", "md"], default="details")
     ap.add_argument("--levels", choices=["auto", "style", "numbering"], default="auto",
                     help="which heading level estimate to use")
-    # drop-running: are the footers/headers dropped? Yes = true (no headers), no = false (keep headers)
     ap.add_argument("--drop-running", action="store_true",
                     help="pages mode: also drop headers/footers/page numbers")
     ap.add_argument("--page-format", default="Start of page {n}")
     a = ap.parse_args()
 
     with open(a.blocks, encoding="utf-8") as f:
-        blocks = json.load(f)
+        data = json.load(f)
+    blocks = data["blocks"] if isinstance(data, dict) else data      # pdf2blocks_pipeline output or a plain list
     keep_running = a.mode == "pages" and not a.drop_running
     md = render(build(blocks, a.mode, a.levels, keep_running), a.footnotes, a.page_format)
     with open(a.output, "w", encoding="utf-8") as f:
