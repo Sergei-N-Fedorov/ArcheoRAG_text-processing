@@ -11,14 +11,18 @@ Footnotes are attached to their marker in the body text:
   --footnotes details  -> <details> block right after the paragraph (default)
   --footnotes md       -> Markdown footnotes [^id] (rendered at the bottom by most viewers)
 
-Usage:
-  python blocks2md.py out/book/blocks.json --mode doc   -o book.md
-  python blocks2md.py out/book/blocks.json --mode pages -o book_pages.md
+Usage (inputs: *.blocks.json files and/or folders searched recursively):
+  python blocks2md.py out/                                  # every *.blocks.json under out/ -> <name>.md next to it
+  python blocks2md.py out/ --mode both --outdir md/         # doc + pages versions into one folder
+  python blocks2md.py out/x/x.blocks.json --name source     # file name from the original PDF name
+  python blocks2md.py out/ --front-matter                   # add a YAML header with document information
+Output names: <name>.md (doc mode) and <name>.pages.md (pages mode); <name> = doc_id (default) or source PDF name.
 """
 import argparse
 import json
 import re
 from collections import defaultdict
+from pathlib import Path
 
 SUP_RE = re.compile(r"<sup>(.*?)</sup>")
 # Abbreviations after which a sentence usually continues (single letters are handled separately)
@@ -225,11 +229,80 @@ def render(elems, fn_style, page_format):
     return "\n\n".join(out) + "\n"
 
 
+def front_matter(data):
+    """YAML header with the document-level information of the pipeline json."""
+    p = data.get("profile", {})
+    m = p.get("metadata", {})
+    clean = lambda v: str(v).replace('"', "'")
+    rows = {"doc_id": data.get("doc_id"), "source_file": p.get("source_file"), "title": m.get("Title"),
+            "author": m.get("Author"), "pages": p.get("pages"), "nature": p.get("nature"),
+            "textlayer": p.get("textlayer", {}).get("verdict"), "blocks": len(data.get("blocks", [])),
+            "blocks_flagged": sum(1 for b in data.get("blocks", []) if b.get("flags")),
+            "pages_to_check": data.get("qc", {}).get("pages_to_check")}
+    fmt = lambda v: str(v) if isinstance(v, (int, float)) else json.dumps(v, ensure_ascii=False) \
+        if isinstance(v, list) else f'"{clean(v)}"'
+    return "---\n" + "\n".join(f"{k}: {fmt(v)}" for k, v in rows.items() if v not in (None, "", [])) + "\n---\n\n"
+
+
+def output_name(data, json_path, naming):
+    """File name stem: doc_id (unique, default) or the original PDF name (readable, may collide)."""
+    src = data.get("profile", {}).get("source_file") if isinstance(data, dict) else None
+    if naming == "source" and src:
+        return re.sub(r"[^\w\-]+", "_", Path(src).stem).strip("_")
+    name = Path(json_path).name
+    return name[:-len(".blocks.json")] if name.endswith(".blocks.json") else Path(json_path).stem
+
+
+def convert_file(json_path, outdir=None, modes=("doc",), levels="auto", footnotes="details",
+                 front=False, naming="doc_id", drop_running=False, page_format="Start of page {n}"):
+    """One pipeline json -> one or two Markdown files. Returns the written paths."""
+    json_path = Path(json_path)
+    with open(json_path, encoding="utf-8") as f:
+        data = json.load(f)
+    blocks = data["blocks"] if isinstance(data, dict) else data      # pipeline output or a plain list
+    folder = Path(outdir).expanduser() if outdir else json_path.parent
+    folder.mkdir(parents=True, exist_ok=True)
+    name, written = output_name(data, json_path, naming), []
+    for mode in modes:
+        keep_running = mode == "pages" and not drop_running
+        md = render(build(blocks, mode, levels, keep_running), footnotes, page_format)
+        if front and isinstance(data, dict):
+            md = front_matter(data) + md
+        path = folder / (f"{name}.md" if mode == "doc" else f"{name}.pages.md")
+        path.write_text(md, encoding="utf-8")
+        written.append(path)
+        print(f"written {path}")
+    return written
+
+
+def convert_many(inputs, **kw):
+    """Files and/or folders. A folder is searched recursively for *.blocks.json; by default each
+    Markdown file is written next to its json."""
+    files = []
+    for item in inputs:
+        p = Path(item).expanduser()
+        if not p.exists():
+            print(f"path not found: {p}  (quote paths with spaces or brackets in the shell)")
+        elif p.is_dir():
+            found = sorted(p.rglob("*.blocks.json"))
+            print(f"{p}: {len(found)} *.blocks.json found")
+            files += found
+        else:
+            files.append(p)
+    for f in files:
+        try:
+            convert_file(f, **kw)
+        except Exception as e:                        # one bad file must not stop the batch
+            print(f"FAILED {f}: {e}")
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
-    ap.add_argument("blocks")
-    ap.add_argument("--mode", choices=["pages", "doc"], default="doc")
-    ap.add_argument("-o", "--output", default="out.md")
+    ap.add_argument("inputs", nargs="+", help="*.blocks.json files and/or folders")
+    ap.add_argument("--mode", choices=["doc", "pages", "both"], default="doc")
+    ap.add_argument("--outdir", default=None, help="default: next to each input json")
+    ap.add_argument("--name", choices=["doc_id", "source"], default="doc_id", dest="naming")
+    ap.add_argument("--front-matter", action="store_true", dest="front")
     ap.add_argument("--footnotes", choices=["details", "md"], default="details")
     ap.add_argument("--levels", choices=["auto", "style", "numbering"], default="auto",
                     help="which heading level estimate to use")
@@ -237,12 +310,6 @@ if __name__ == "__main__":
                     help="pages mode: also drop headers/footers/page numbers")
     ap.add_argument("--page-format", default="Start of page {n}")
     a = ap.parse_args()
-
-    with open(a.blocks, encoding="utf-8") as f:
-        data = json.load(f)
-    blocks = data["blocks"] if isinstance(data, dict) else data      # pdf2blocks_pipeline output or a plain list
-    keep_running = a.mode == "pages" and not a.drop_running
-    md = render(build(blocks, a.mode, a.levels, keep_running), a.footnotes, a.page_format)
-    with open(a.output, "w", encoding="utf-8") as f:
-        f.write(md)
-    print(f"written {a.output}")
+    convert_many(a.inputs, outdir=a.outdir, modes=("doc", "pages") if a.mode == "both" else (a.mode,),
+                 levels=a.levels, footnotes=a.footnotes, front=a.front, naming=a.naming,
+                 drop_running=a.drop_running, page_format=a.page_format)

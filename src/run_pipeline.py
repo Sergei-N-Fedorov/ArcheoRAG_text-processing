@@ -7,16 +7,16 @@ from pdf2blocks_pipeline import run
 CONFIG = {
     # --- what to process ---------------------------------------------------------
     "input": ["/home/sf/Thesis/RAG_stages/ocr/pdf/test"],            # PDF files and/or folders (searched recursively)
-    "output_dir": "out",            # one sub-folder per document: <name>-<hash>/
+    "output_dir": "/home/sf/Thesis/RAG_stages/ocr/results/pipeline_out",  # (no ~/ !) one sub-folder per document: <name>-<hash>/
     "pages": None,                  # None = all pages; or e.g. [1, 2, 24, 30] for an experiment
 
     # --- which stages to run (any subset, in this order) -------------------------
-    "stages": ["structure"],  # ["profile", "layout", "ocr", "structure"],
+    "stages": ["profile", "layout", "ocr", "structure"],  # ["profile", "layout", "ocr", "structure"],
     "reuse_existing": True,         # skip pages whose result files already exist (resume)
 
     # --- rendering ---------------------------------------------------------------
     "render_dpi": "auto",           # "auto" = native scan dpi limited to [min_dpi, max_dpi]; or e.g. 300
-    "min_dpi": 150,
+    "min_dpi": 200,
     "max_dpi": 300,
 
     # --- layout detector ---------------------------------------------------------
