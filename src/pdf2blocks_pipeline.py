@@ -16,6 +16,7 @@ Requirements (Colab):
   !apt-get -qq install tesseract-ocr tesseract-ocr-rus libtesseract-dev libleptonica-dev
   !pip -q install transformers torch tesserocr pypdfium2 opencv-python-headless pillow
 """
+import difflib
 import hashlib
 import json
 import re
@@ -23,13 +24,14 @@ import shutil
 import statistics as st
 import time
 import traceback
+from collections import Counter
 from pathlib import Path
 
-import cv2  # OpenCV (Open Source Computer Vision Library), for image processing
+import cv2
 import numpy as np
 from PIL import Image, ImageFilter
 
-PIPELINE_VERSION = "1.0"
+PIPELINE_VERSION = "1.1"
 
 # ============================================================================
 # 0. CONFIGURATION DEFAULTS (override in run_pipeline.py)
@@ -51,6 +53,7 @@ DEFAULTS = {
     "ocr_lang": "rus+eng",           # rus first; "+eng" adds Latin terms/names. Use "rus" if it hurts
     "tessdata": None,                # folder with *.traineddata; None = auto-detect
     "ocr_pad": 4,                    # pixels added around a region before OCR
+    "ocr_scale": "auto",             # enlarge crops before OCR ("auto" by print size, or e.g. 1.5, or 1)
     # --- quality control
     "low_conf_threshold": 70,        # block flagged when mean Tesseract confidence is lower
     # --- cleanup after a successful run
@@ -61,6 +64,13 @@ DEFAULTS = {
 # ============================================================================
 # 1. RULES AND HEURISTICS  (everything here is tunable; the rest of the code just calls it)
 # ============================================================================
+
+def norm_label(label):
+    """Detector class names come as 'Page_header', 'Section-header', 'Key-Value Region': one spelling
+    (lower case, hyphens) for all tables below. A mismatch here once made headings, headers and list items
+    'unknown' and left them unrecognised."""
+    return str(label).lower().replace("_", "-").replace(" ", "-")
+
 
 # ---- layout-stage rules ----------------------------------------------------
 NMS_IOU = 0.7              # two regions with IoU above this are the same object: keep the better one
@@ -91,23 +101,86 @@ def guess_label_for_own_region(box, W, H, rules):
 INDENT_MIN, INDENT_MAX = 0.8, 4.0   # red line = first-line shift of 0.8..4 line heights from the column margin
 SHORT_FILL = 0.75                   # last line shorter than 75% of the text width counts as "short"
 WIDE_FRACTION = 0.55                # block wider than 55% of the page = spans all columns
+MAX_EDGE_SLOPE = 0.03               # page margins may drift at most 3% (shear/rotation of the scan)
 FN_START = re.compile(r"^(<sup>|[*†‡])")        # a footnote line that starts with a marker
 PAGENUM_RE = re.compile(r"^[\s\-–—.]*\d{1,4}[\s\-–—.]*$")
 
 
+def plain(text):
+    return re.sub(r"<[^>]+>", "", text)
+
+
 def is_indent(x0, left, h):
-    """Red line: shifted right by INDENT_MIN..INDENT_MAX line heights. A larger shift usually means a
-    wrong margin estimate or a block quote, so it is not treated as a paragraph start."""
+    """Red line: shifted right by INDENT_MIN..INDENT_MAX line heights from the margin. A larger shift
+    usually means a wrong margin estimate or a block quote, so it is not a paragraph start."""
     return INDENT_MIN * h < x0 - left < INDENT_MAX * h
 
 
-def split_paragraphs(lines, left, footnote=False):
-    """Paragraph borders inside one region: a new paragraph starts at an indented line
-    (footnotes: also at a line that begins with a marker)."""
+def robust_edge(ys, xs, side, h):
+    """Left or right text margin as a straight line x = a + k*y (k = drift of the scan: rotation or shear).
+    Theil-Sen slope (median of pairwise slopes, immune to indented / short lines), intercept from the
+    outermost 60% of the lines, one trimmed least-squares refinement. Returns (a, k)."""
+    ys, xs = np.asarray(ys, float), np.asarray(xs, float)
+    if len(xs) < 4:
+        return float(np.percentile(xs, 10 if side == "left" else 90)), 0.0
+    idx = np.linspace(0, len(xs) - 1, min(len(xs), 120)).astype(int)
+    yf, xf = ys[idx], xs[idx]
+    slopes = [(xf[j] - xf[i]) / (yf[j] - yf[i]) for i in range(len(yf)) for j in range(i + 1, len(yf))
+              if abs(yf[j] - yf[i]) > 3 * h]
+    k = float(np.clip(np.median(slopes), -MAX_EDGE_SLOPE, MAX_EDGE_SLOPE)) if len(slopes) >= 3 else 0.0
+    r = xs - k * ys
+    keep = r <= np.percentile(r, 60) if side == "left" else r >= np.percentile(r, 40)
+    a = float(np.median(r[keep]))
+    near = np.abs(xs - (a + k * ys)) < 0.5 * h
+    if near.sum() >= 4:
+        k2, a2 = np.polyfit(ys[near], xs[near], 1)
+        if abs(k2) <= MAX_EDGE_SLOPE:
+            k, a = float(k2), float(a2)
+    return a, k
+
+
+def edge_at(edge, y):
+    return edge[0] + edge[1] * y
+
+
+def split_paragraphs(lines, edges, footnote=False):
+    """Paragraph borders inside one region: a new paragraph starts at an indented line (indent measured
+    from the margin LINE at that height, so a drifting scan does not create false paragraphs);
+    footnotes: also at a line that begins with a marker."""
     groups = [[lines[0]]]
     for l in lines[1:]:
-        new = is_indent(l["bbox"][0], left, l["ref_h"]) or (footnote and FN_START.match(l["text"]))
+        yc = (l["bbox"][1] + l["bbox"][3]) / 2
+        new = is_indent(l["bbox"][0], edge_at(edges["left"], yc), edges["h"]) or \
+            (footnote and FN_START.match(l["text"]))
         if new:
+            groups.append([l])
+        else:
+            groups[-1].append(l)
+    return groups
+
+
+def parse_footnote_start(text):
+    """Split a footnote/note into (marker, rest). Marker: a superscript or a leading number/symbol."""
+    m = re.match(r"^\s*<sup>(.*?)</sup>\s*", text) or re.match(r"^\s*(\d{1,3}|[*†‡])\s+", text)
+    return (m.group(1).strip(), text[m.end():]) if m else (None, text)
+
+
+def split_notes(lines, state):
+    """Notes at the end of an article: a new note starts at a line whose marker is the next number
+    (up to +3, OCR may miss one); lines without a marker continue the previous note (state['last']
+    survives across regions and pages, so a note that continues on the next page stays whole)."""
+    groups = []
+    for l in lines:
+        m, _ = parse_footnote_start(l["text"])
+        starts = False
+        if m is not None:
+            if m.isdigit():
+                starts = state["last"] is None or state["last"] < int(m) <= state["last"] + 3
+                if starts:
+                    state["last"] = int(m)
+            else:
+                starts = True
+        if starts or not groups:
             groups.append([l])
         else:
             groups[-1].append(l)
@@ -131,38 +204,277 @@ def column_of_blocks(blocks, page_w):
     return two_cols
 
 
+# ---- superscripts (stage 2 uses these constants) ----------------------------------
+SUP_H = 0.75               # superscript glyph: height < 75% of the line's tallest glyphs (p90)...
+SUP_RAISE = 0.15           # ...and raised above the baseline by > 15% of it
+
+
+def infer_sups(blocks):
+    """Recovery for footnote marks that OCR or geometry missed: if a page has a footnote with marker N,
+    but no superscript N was found in the text, a number N glued to the end of a word ('слово3') is
+    converted to <sup>N</sup> and flagged for review."""
+    markers = {b["marker"] for b in blocks if b["type"] == "footnote" and b.get("marker", "") and b["marker"].isdigit()}
+    found = {m for b in blocks for m in b.get("footnote_refs", [])}
+    for m in sorted(markers - found, key=int):
+        for b in blocks:
+            if b["type"] in ("paragraph", "abstract", "list_item", "caption") and b["text"]:
+                new, n = re.subn(r"(?<=[^\W\d_])" + m + r"(?=[\s.,;:!?)»”\"]|$)", f"<sup>{m}</sup>", b["text"], count=1)
+                if n:
+                    b["text"] = new
+                    b.setdefault("footnote_refs", []).append(m)
+                    b["flags"].append("sup_inferred")
+                    break
+
+
+# ---- headings: levels from formatting, control against outline and printed contents ---------
+SIZE_TOL = 0.07            # font sizes within 7% count as the same size
+MATCH_MIN = 0.6            # minimal title similarity to match an outline/contents entry with a heading
+HEAD_TYPES = ("heading", "title", "abstract_heading")
+
+
 def heading_levels(blocks):
-    """Heading level from style (size, caps, bold ranking) and from numbering ('1.2.3' -> 3).
-    Both are stored; a conflict between them is flagged for manual review."""
-    heads = [b for b in blocks if b["type"] == "heading"]
-    style = lambda b: (round(b["font_size_pt"] or 0), bool(b["all_caps"]), bool(b["bold"]))
-    ranked = sorted({style(b) for b in heads}, reverse=True)
+    """Level of every heading from its FORMATTING: font sizes are clustered (tolerance SIZE_TOL), then
+    styles (size cluster, caps, bold) are ranked from most to least prominent; rank = level (1 = top).
+    Numbering ('1.2.3' -> 3) is stored separately; a disagreement is flagged for review."""
+    heads = [b for b in blocks if b["type"] == "heading" and b["font_size_pt"]]
+    clusters = []
+    for s in sorted({b["font_size_pt"] for b in heads}, reverse=True):
+        if clusters and s >= clusters[-1][-1] * (1 - SIZE_TOL):
+            clusters[-1].append(s)
+        else:
+            clusters.append([s])
+    cid = {s: i for i, c in enumerate(clusters) for s in c}
+    style = lambda b: (cid[b["font_size_pt"]], not b["all_caps"], not b["bold"])
+    ranked = sorted({style(b) for b in heads})
     for b in heads:
-        b["heading_level_by_style"] = ranked.index(style(b)) + 1
-        m = re.match(r"^\s*(\d+(?:\.\d+)*)\.?\s", b["text"])
+        b["heading_level"] = ranked.index(style(b)) + 1
+        m = re.match(r"^\s*(\d+(?:\.\d+)*)\.?\s", plain(b["text"]))
         if m:
             b["heading_level_by_numbering"] = m.group(1).count(".") + 1
-            if b["heading_level_by_numbering"] != b["heading_level_by_style"]:
+            if b["heading_level_by_numbering"] != b["heading_level"]:
                 b["flags"].append("heading_level_conflict")
 
 
-# ---- links: footnotes, citations, bibliography (stage 3) ---------------------
+def norm_title(t):
+    return re.sub(r"[\W_]+", " ", plain(t).lower().replace("ё", "е")).strip()
+
+
+def title_similarity(a, b):
+    """0..1; handles an outline title that contains extra words (author name) around the heading."""
+    a, b = norm_title(a), norm_title(b)
+    if not a or not b:
+        return 0.0
+    r = difflib.SequenceMatcher(None, a, b).ratio()
+    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+    if len(short) >= 6 and short in long_:
+        r = max(r, 0.75 + 0.25 * len(short) / len(long_))
+    return r
+
+
+def best_heading(title, page, heads, page_tol):
+    best, best_s = None, 0.0
+    for b in heads:
+        if page is not None and abs(b["page"] - page) > page_tol:
+            continue
+        s = title_similarity(title, b["text"])
+        if s > best_s:
+            best, best_s = b, s
+    return (best, best_s) if best_s >= MATCH_MIN else (None, best_s)
+
+
+def check_outline(blocks, items):
+    """Control of the PDF outline (bookmarks) against the headings found on the pages. The outline is
+    NOT used to set levels; discrepancies become warnings and flags."""
+    heads = [b for b in blocks if b["type"] in HEAD_TYPES and b["text"]]
+    usable = [it for it in items if not it.get("suspicious") and it.get("page")]
+    matched, unmatched, pairs = 0, [], Counter()
+    for it in usable:
+        b, _ = best_heading(it["title"], it["page"], heads, 1)
+        if b is None:
+            unmatched.append(f"{it['title']} (p. {it['page']})")
+            continue
+        matched += 1
+        b["toc_level"] = it["level"]
+        if b.get("heading_level"):
+            pairs[(b["heading_level"], it["level"])] += 1
+    mapping = {}
+    for (sl, tl), n in pairs.items():
+        mapping.setdefault(sl, {})[tl] = n
+    warnings = []
+    if usable and matched / len(usable) < 0.7:
+        warnings.append(f"only {matched} of {len(usable)} outline entries were found among the detected headings")
+    for sl, d in sorted(mapping.items()):
+        tot, (top_tl, top_n) = sum(d.values()), max(d.items(), key=lambda kv: kv[1])
+        if tot >= 3 and top_n / tot < 0.75:
+            warnings.append(f"headings of formatting level {sl} match several outline levels {d}: "
+                            f"formatting and outline disagree")
+        elif tot >= 3:
+            for b in blocks:
+                if b.get("toc_level") and b.get("heading_level") == sl and b["toc_level"] != top_tl:
+                    b["flags"].append("heading_level_differs_from_outline")
+    levels_fmt = len({b["heading_level"] for b in blocks if b.get("heading_level")})
+    levels_out = len({it["level"] for it in usable})
+    if levels_fmt and levels_out and levels_fmt != levels_out:
+        warnings.append(f"formatting gives {levels_fmt} heading levels, the outline has {levels_out}")
+    return {"entries": len(items), "usable": len(usable), "matched": matched, "unmatched": unmatched[:30],
+            "level_mapping": {str(k): v for k, v in mapping.items()}, "warnings": warnings}
+
+
+CONTENTS_RE = re.compile(r"^\W*(оглавление|содержание|contents|table\s+of\s+contents)\W*$", re.I)
+ENTRY_RE = re.compile(r"^(?P<title>.*?\S)\s*(?P<lead>[.…·_\-–—]{2,})?\s*(?P<page>\d{1,4})\s*$")
+
+
+def parse_printed_contents(ocr_pages, blocks):
+    """The contents (оглавление) printed in the document: lines 'title ..... page'. Gives sections with
+    page ranges; entries are matched with the detected headings as a control. Printed page numbers are
+    converted to PDF pages with the offset measured on the page-number blocks."""
+    start = None
+    for i, pg in enumerate(ocr_pages):
+        for r in pg["regions"]:
+            if r["label"] in ("section-header", "title", "text") and r.get("lines"):
+                t = plain(" ".join(l["text"] for l in r["lines"])).strip()
+                if len(t) < 40 and CONTENTS_RE.match(t):
+                    start = i
+                    break
+        if start is not None:
+            break
+    if start is None:
+        return None
+    entries, pages = [], []
+    for pg in ocr_pages[start:start + 8]:
+        lines = [l for r in pg["regions"] if r["label"] not in ("page-header", "page-footer")
+                 for l in r.get("lines", [])]
+        lines.sort(key=lambda l: (l["bbox"][1], l["bbox"][0]))
+        if not lines:
+            continue
+        right = float(np.percentile([l["bbox"][2] for l in lines], 90))
+        found, pending = [], ""
+        for l in lines:
+            t = plain(l["text"]).strip()
+            m = ENTRY_RE.match(t)
+            if m and any(c.isalpha() for c in m["title"]) and not CONTENTS_RE.match(t) and \
+                    (m["lead"] or l["bbox"][2] >= right - 0.04 * pg["width"]):
+                found.append({"title": (pending + " " + m["title"]).strip(), "printed_page": int(m["page"]),
+                              "x0": l["bbox"][0], "h": l["ref_h"]})
+                pending = ""
+            elif not CONTENTS_RE.match(t):
+                pending = (pending + " " + t)[-200:] if len(t) < 120 else ""
+        if len(found) < 3 and pg is not ocr_pages[start]:
+            break                                           # the contents ended on the previous page
+        if found:
+            entries += found
+            pages.append(pg["page"])
+    if not entries:
+        return None
+    offs = [b["page"] - int(re.sub(r"\D", "", b["text"])) for b in blocks
+            if b["type"] == "page_number" and re.sub(r"\D", "", b["text"])]
+    off = None
+    if offs:
+        o, cnt = Counter(offs).most_common(1)[0]
+        off = o if cnt / len(offs) >= 0.5 else None
+    tol = 0.8 * float(np.median([e["h"] for e in entries]))
+    xs = []
+    for x in sorted({round(e["x0"]) for e in entries}):          # indentation clusters -> level hint
+        if not xs or x - xs[-1] > tol:
+            xs.append(x)
+    heads = [b for b in blocks if b["type"] in HEAD_TYPES and b["text"] and b["page"] not in pages]
+    unmatched = []
+    for i, e in enumerate(entries):
+        e["level_hint"] = 1 + max(j for j, x in enumerate(xs) if x <= e["x0"] + tol)
+        e["page"] = e["printed_page"] + off if off is not None else None
+        e["end_page"] = entries[i + 1]["printed_page"] + off if off is not None and i + 1 < len(entries) else None
+        b, s = best_heading(e["title"], e["page"], heads, 1 if off is not None else 10 ** 6)
+        e["block_id"], e["match"] = (b["id"], round(s, 2)) if b else (None, round(s, 2))
+        if not b:
+            unmatched.append(f"{e['title']} (p. {e['printed_page']})")
+        del e["x0"], e["h"]
+    warnings = []
+    if off is None:
+        warnings.append("printed page numbers could not be mapped to PDF pages (no reliable page-number blocks)")
+    if unmatched and len(unmatched) / len(entries) > 0.3:
+        warnings.append(f"{len(unmatched)} of {len(entries)} contents entries were not found among the headings")
+    return {"pages": pages, "page_offset": off, "entries": entries,
+            "check": {"matched": len(entries) - len(unmatched), "unmatched": unmatched[:30], "warnings": warnings}}
+
+
+# ---- abstract, keywords (stage 3) ---------------------------------------------------
+KEYWORDS_RE = re.compile(r"^\W*(ключевые\s+слова|keywords?|key\s+words)\s*[:.\-–—]?\s*", re.I)
+ABSTRACT_HEAD_RE = re.compile(r"^\W*(аннотация|резюме|abstract|summary)\s*[:.\-–—]?\s*", re.I)
+ABSTRACT_INLINE_RE = re.compile(r"^\W*(аннотация|резюме|abstract|summary)\s*[:.\-–—]\s*", re.I)
+FRONT_NOISE_RE = re.compile(r"\b(УДК|ББК|UDC|DOI|ISSN)\b|doi:|©", re.I)
+ABSTRACT_MIN_CHARS = 200   # a paragraph placed before the keywords counts as abstract if at least this long
+ABSTRACT_MAX_BLOCKS = 3
+
+
+def script_of(text):
+    """'cyrillic' / 'latin' / 'mixed' by the share of letters (to tell Russian and English abstracts apart)."""
+    t = plain(text)
+    cyr = sum("\u0400" <= c <= "\u04ff" for c in t)
+    lat = sum(c.isascii() and c.isalpha() for c in t)
+    if cyr + lat < 5:
+        return None
+    r = cyr / (cyr + lat)
+    return "cyrillic" if r > 0.8 else "latin" if r < 0.2 else "mixed"
+
+
+def mark_front_matter(blocks):
+    """Keywords and abstract.
+    * 'Ключевые слова:' / 'Keywords:' at the start of a block -> type keywords (+ list of words), whatever
+      the detector called it. The paragraphs right before it (long, not UDC/DOI lines, up to 3) are the
+      abstract -> flag abstract_by_position (the position is the only evidence).
+    * 'Аннотация' / 'Abstract' as a heading -> abstract_heading, the paragraphs after it are the abstract;
+      as a paragraph start ('Abstract. ...') -> that paragraph is the abstract (marker in the text)."""
+    skip = ("header_footer", "page_number")
+    for i, b in enumerate(blocks):
+        if b["type"] not in ("paragraph", "heading", "other", "list_item") or not b["text"]:
+            continue
+        t = plain(b["text"]).strip()
+        m = KEYWORDS_RE.match(t)
+        if m and len(t) < 700:
+            b["type"], b["script"] = "keywords", script_of(t[m.end():])
+            b["keywords"] = [k.strip(" .") for k in re.split(r"[;,]", t[m.end():]) if k.strip(" .")]
+            j, count = i - 1, 0
+            while j >= 0 and count < ABSTRACT_MAX_BLOCKS:
+                p = blocks[j]
+                if p["type"] in skip:
+                    j -= 1
+                    continue
+                if p["type"] != "paragraph" or p["page"] != b["page"] or FRONT_NOISE_RE.search(p["text"]) \
+                        or len(p["text"]) < ABSTRACT_MIN_CHARS:
+                    break
+                p["type"], p["script"] = "abstract", script_of(p["text"])
+                p["flags"].append("abstract_by_position")
+                count, j = count + 1, j - 1
+            continue
+        m = ABSTRACT_HEAD_RE.match(t)
+        if m and b["type"] == "heading" and len(t) - m.end() < 3:
+            b["type"] = "abstract_heading"
+            j, count = i + 1, 0
+            while j < len(blocks) and count < 5:
+                q = blocks[j]
+                if q["type"] in skip:
+                    j += 1
+                    continue
+                if q["type"] != "paragraph" or KEYWORDS_RE.match(plain(q["text"])):
+                    break
+                q["type"], q["script"] = "abstract", script_of(q["text"])
+                count, j = count + 1, j + 1
+        elif b["type"] == "paragraph" and ABSTRACT_INLINE_RE.match(t) and len(t) > 60:
+            b["type"], b["script"] = "abstract", script_of(t)
+
+
+# ---- notes, footnotes, citations, bibliography (stage 3) ------------------------------
+NOTES_HEADING_RE = re.compile(r"^\W*(примечани\w+|сноски|notes?|endnotes|комментарии)\W*$", re.I)
 BIB_HEADING_RE = re.compile(r"^\W*(список\s+литературы|литература|библиографи\w+|список\s+источников|"
                             r"источники|references|bibliography)\W*$", re.I)
 BIB_ENTRY_RE = re.compile(r"^\s*\[?(\d{1,3})[.\])]\s+\S")
 CITE_RE = re.compile(r"\[(\d{1,3}(?:\s*[,;–\-]\s*\d{1,3})*)\]")
 
 
-def parse_footnote_start(text):
-    """Split a footnote block into (marker, rest). Marker is a superscript or a leading number/symbol."""
-    m = re.match(r"^\s*<sup>(.*?)</sup>\s*", text) or re.match(r"^\s*(\d{1,3}|[*†‡])\s+", text)
-    return (m.group(1).strip(), text[m.end():]) if m else (None, text)
-
-
 def citation_numbers(text):
     """'[3]', '[1, 4]', '[5–7]' -> [3], [1, 4], [5, 6, 7] (bracketed numbers only)."""
     nums = []
-    for g in CITE_RE.findall(re.sub(r"<[^>]+>", "", text)):
+    for g in CITE_RE.findall(plain(text)):
         for part in re.split(r"\s*[,;]\s*", g):
             rng = re.split(r"\s*[–\-]\s*", part)
             if len(rng) == 2 and rng[0].isdigit() and rng[1].isdigit() and 0 < int(rng[1]) - int(rng[0]) < 50:
@@ -176,7 +488,6 @@ def citation_numbers(text):
 TL_MIN_LETTERS = 200       # a page counts as "has text" with at least this many letters
 TL_MIN_CYR = 0.5           # share of Cyrillic among letters for a Russian-language layer
 TL_MAX_BAD = 0.03          # share of mojibake-like characters tolerated
-TL_RECALL_MIN = 0.85       # OCR text must contain this share of the layer's words (page QC)
 
 
 # ============================================================================
@@ -247,7 +558,7 @@ def params_guard(doc):
     detector or OCR settings changed since the last run, old layout/ocr files are removed."""
     c = doc.cfg
     key = json.dumps([c["render_dpi"], c["min_dpi"], c["max_dpi"], c["default_dpi"], c["detector_threshold"],
-                      c["detector_blur"], c["coverage_check"], c["ocr_lang"], PIPELINE_VERSION])
+                      c["detector_blur"], c["coverage_check"], c["ocr_lang"], c["ocr_scale"], PIPELINE_VERSION])
     marker = doc.dir / f"{doc.doc_id}.params.txt"
     if marker.exists() and marker.read_text() != key:
         doc.log("parameters changed since the previous run: removing old page images, layout and OCR files")
@@ -384,9 +695,12 @@ def stage_profile(doc):
     warnings = []
     if any("JBIG2Decode" in x.get("filters", []) for x in scanned):
         warnings.append("JBIG2 compression: lossy symbol substitution is possible (6/8, 5/6 confusions)")
-    if nature == "digital":
-        warnings.append("born-digital PDF: text, fonts and sizes could be read from the PDF directly "
-                        "(not implemented in this version; OCR is used)")
+    if nature == "digital" and layer["verdict"] == "good":
+        warnings.append("born-digital PDF with a good text layer: text, fonts and sizes could be read from the "
+                        "PDF directly (not implemented in this version; OCR is used)")
+    elif nature == "digital":
+        warnings.append(f"digital PDF, but its text layer is {layer['verdict']} (probably broken font encoding): "
+                        f"the text can only come from OCR")
     profile = {"source_file": doc.pdf.name, "pipeline_version": PIPELINE_VERSION, "pages": n,
                "metadata": meta, "toc": toc, "nature": nature, "native_dpi": native, "color_mode": mode,
                "render_dpi": render, "textlayer": layer, "warnings": warnings, "sample_pages": infos,
@@ -431,7 +745,7 @@ def detect(img, threshold):
         out = model(**proc(images=[img], return_tensors="pt").to(device))
     res = proc.post_process_object_detection(
         out, target_sizes=torch.tensor([img.size[::-1]]), threshold=threshold)[0]
-    return [{"label": model.config.id2label[int(lab)].lower().replace(" ", "-"),
+    return [{"label": norm_label(model.config.id2label[int(lab)]),
              "bbox": [round(float(v), 1) for v in box.tolist()], "score": round(float(s), 3),
              "source": "detector", "flags": []}
             for s, lab, box in zip(res["scores"], res["labels"], res["boxes"])]
@@ -517,8 +831,41 @@ def analyse_ink(gray):
     prof -= prof.mean()
     ac = np.correlate(prof, prof, "full")[len(prof) - 1:]
     lo, hi = max(4, int(0.004 * h)), max(8, int(0.08 * h))
-    pitch = lo + int(np.argmax(ac[lo:hi])) if ac[lo:hi].max() > 0 else int(0.015 * h)
+    pitch = int(0.015 * h)
+    if ac[0] > 0 and hi > lo + 3:
+        ac = ac / ac[0]
+        seg = ac[lo:hi]
+        peaks = [lo + k for k in range(1, len(seg) - 1) if seg[k] > seg[k - 1] and seg[k] >= seg[k + 1] and seg[k] > 0.1]
+        if peaks:                                     # first STRONG peak = one line (the maximum may be 2 lines)
+            top = max(ac[p] for p in peaks)
+            pitch = next(p for p in peaks if ac[p] >= 0.6 * top)
     return {"ink": ink, "scale": scale, "pitch": pitch, "rules": rules}
+
+
+def estimate_skew(ink):
+    """Tilt of the text lines as a slope dy/dx (y down) and the disagreement between the page halves
+    (large = page not rigid, e.g. a curved book page). The ink mask is sheared (y' = y - s*x) for many
+    values of s; the right s makes the row profile sharpest, because the gaps between lines are
+    straight again. Uses the white gaps of the whole page, not a single line or margin."""
+    h, w = ink.shape
+    f = 600 / w if w > 600 else 1.0
+    small = (cv2.resize(ink * 255, None, fx=f, fy=f, interpolation=cv2.INTER_AREA) > 60).astype(np.uint8)
+
+    def sharp(img, sl):
+        hh, ww = img.shape
+        pad = int(abs(sl) * ww) + 2
+        M = np.float32([[1, 0, 0], [-sl, 1, max(sl, 0) * ww]])
+        p = cv2.warpAffine(img, M, (ww, hh + pad)).sum(axis=1).astype(np.float64)
+        return float((p ** 2).sum())
+
+    def best(img):
+        coarse = np.arange(-0.05, 0.0501, 0.005)
+        c = coarse[int(np.argmax([sharp(img, sl) for sl in coarse]))]
+        fine = np.arange(c - 0.005, c + 0.00501, 0.0005)
+        return float(fine[int(np.argmax([sharp(img, sl) for sl in fine]))])
+
+    H, W = small.shape
+    return best(small), abs(best(small[:, :W // 2]) - best(small[:, W // 2:]))
 
 
 def smear(mask, pitch):
@@ -589,6 +936,7 @@ def stage_layout(doc, profile):
         regions = detect(det_img, cfg["detector_threshold"])
         W, H = img.size
         geo = analyse_ink(np.array(img.convert("L")))
+        skew, skew_spread = estimate_skew(geo["ink"])       # tilt of the text lines (used by OCR and stage 3)
         recovered = added = 0
         if cfg["coverage_check"]:
             regions = resolve_overlaps(regions)                       # clean first, then check coverage
@@ -613,6 +961,8 @@ def stage_layout(doc, profile):
                 r["flags"].append("little_ink")
             r["bbox"] = [round(v, 1) for v in r["bbox"]]
         write_json(out, {"page": p, "width": W, "height": H, "dpi": dpi, "line_pitch_px": round(geo["pitch"] / s, 1),
+                         "skew_tan": round(skew, 5), "skew_deg": round(float(np.degrees(np.arctan(skew))), 2),
+                         "skew_spread_deg": round(float(np.degrees(np.arctan(skew_spread))), 2),
                          "rules": [[round(v, 1) for v in r] for r in geo["rules"]], "regions": regions,
                          "recovered_by_detector": recovered, "added_by_geometry": added}, doc)
         doc.log(f"layout: page {p}: {len(regions)} regions (recovered {recovered}, own {added})")
@@ -630,18 +980,35 @@ SUP_UNICODE = str.maketrans("⁰¹²³⁴⁵⁶⁷⁸⁹", "0123456789")
 SUP_CHARS = set("0123456789*†‡")          # characters that may be superscripts (footnote marks)
 
 
+TESSDATA_DIRS = ["/usr/share/tesseract-ocr/*/tessdata", "/usr/share/tessdata", "/usr/local/share/tessdata",
+                 "/usr/share/tesseract/tessdata", "/opt/homebrew/share/tessdata",
+                 # inside toolbox/distrobox containers the host file system is mounted here:
+                 "/run/host/usr/share/tesseract-ocr/*/tessdata", "/run/host/usr/share/tessdata"]
+
+
+def missing_languages(folder, lang):
+    """Languages of 'rus+eng' that have no <lang>.traineddata in the folder."""
+    import os
+    return [l for l in lang.split("+") if not os.path.exists(os.path.join(folder, l + ".traineddata"))]
+
+
 def find_tessdata(lang):
-    """Locate the tessdata folder containing the first requested language."""
+    """Look for a tessdata folder that contains ALL requested languages (TESSDATA_PREFIX first)."""
     import glob
     import os
-    first = lang.split("+")[0]
+    cands = []
     env = os.environ.get("TESSDATA_PREFIX")
-    cands = ([env, os.path.join(env, "tessdata")] if env else []) \
-        + glob.glob("/usr/share/tesseract-ocr/*/tessdata") + ["/usr/share/tessdata", "/usr/local/share/tessdata"]
+    if env:
+        cands += [env, os.path.join(env, "tessdata")]
+    for pattern in TESSDATA_DIRS:
+        cands += sorted(glob.glob(pattern))
     for p in cands:
-        if os.path.exists(os.path.join(p, first + ".traineddata")):
+        if os.path.isdir(p) and not missing_languages(p, lang):
             return p
-    raise RuntimeError(f"{first}.traineddata not found: install tesseract-ocr-{first} or set cfg['tessdata']")
+    raise RuntimeError(
+        f"no tessdata folder with all of '{lang}' found. Install the language data (e.g. "
+        f"tesseract-ocr-rus / tesseract-langpack-rus) or set cfg['tessdata'] to the folder that contains "
+        f"rus.traineddata (find it with: find / -name rus.traineddata 2>/dev/null)")
 
 
 def slant_of(ink):
@@ -657,30 +1024,54 @@ def slant_of(ink):
     return best_s
 
 
-def finish_line(syms, ink, off, dpi):
+def finish_line(syms, ink, off, dpi, skew=0.0):
     """syms: [(char, (l,t,r,b), conf, starts_word)] of one text line -> line dict.
     A digit/footnote symbol that is both SMALL and RAISED above the baseline is a superscript and is
-    written as <sup>..</sup> (so it never becomes a number inside the text)."""
-    alpha = [s for s in syms if s[0].isalpha()] or syms
-    ref_h = float(np.percentile([s[1][3] - s[1][1] for s in alpha], 75))    # ~ascender height
-    base = med([s[1][3] for s in alpha])                                    # baseline estimate
+    written as <sup>..</sup> (so it never becomes a number inside the text). Size and height are measured
+    on the real glyph shapes (connected components of the line image) because Tesseract's symbol boxes
+    are only approximate; the page tilt (skew = dy/dx) is subtracted so a long tilted line keeps one baseline."""
+    cx = lambda b: (b[0] + b[2]) / 2
+    x_ref = cx(syms[0][1])
+    tilt = lambda b: skew * (cx(b) - x_ref)
+    l = min(s[1][0] for s in syms); t = min(s[1][1] for s in syms)
+    r = max(s[1][2] for s in syms); b = max(s[1][3] for s in syms)
+    pad = 3
+    t0, b0, l0, r0 = max(t - pad, 0), min(b + pad, ink.shape[0]), max(l - pad, 0), min(r + pad, ink.shape[1])
+    n, _, stats, cent = cv2.connectedComponentsWithStats(ink[t0:b0, l0:r0], connectivity=8)
+    comps = [(l0 + stats[i][0], t0 + stats[i][1], l0 + stats[i][0] + stats[i][2], t0 + stats[i][1] + stats[i][3],
+              l0 + cent[i][0], t0 + cent[i][1]) for i in range(1, n)]
+
+    def tight(box):
+        """Extent of the ink components centred inside the symbol box (the real glyph)."""
+        inside = [c for c in comps if box[0] - 1 <= c[4] <= box[2] + 1 and box[1] - 2 <= c[5] <= box[3] + 2]
+        if not inside:
+            return box
+        tb = (min(c[0] for c in inside), min(c[1] for c in inside), max(c[2] for c in inside), max(c[3] for c in inside))
+        return tb if (tb[3] - tb[1]) <= 1.4 * (box[3] - box[1]) + 2 else box    # merged with neighbours: distrust
+
+    tb = [tight(s[1]) for s in syms]
+    alpha = [i for i, s in enumerate(syms) if s[0].isalpha()] or list(range(len(syms)))
+    heights = [tb[i][3] - tb[i][1] for i in alpha]
+    ref_h = float(np.percentile(heights, 75))             # ~ascender height; scale for font size, stroke, indents
+    top_h = float(max(np.percentile(heights, 90), 1.3 * np.median(heights)))   # digit/capital height: reference for
+                                                          # superscripts (Cyrillic lines often have no ascenders,
+                                                          # so p75 is only the x-height; digits are ~1.4 x-height)
+    base = med([tb[i][3] - tilt(tb[i]) for i in alpha])                         # baseline estimate
     text, in_sup = "", False
-    for ch, (l, t, r, b), conf, new_word in syms:
+    for (ch, box, conf, new_word), g in zip(syms, tb):
         is_sup = (ch in "⁰¹²³⁴⁵⁶⁷⁸⁹" or
-                  (ch in SUP_CHARS and (b - t) < 0.75 * ref_h and (base - b) > 0.15 * ref_h))
+                  (ch in SUP_CHARS and (g[3] - g[1]) < SUP_H * top_h and base - (g[3] - tilt(g)) > SUP_RAISE * top_h))
         ch = ch.translate(SUP_UNICODE)
         if in_sup and not is_sup:
             text += "</sup>"
         if is_sup and not in_sup:
-            text += "<sup>"
+            text += "<sup>"                          # superscript stays glued to the word
         elif new_word and text and not is_sup:
             text += " "
         text += ch
         in_sup = is_sup
     if in_sup:
         text += "</sup>"
-    l = min(s[1][0] for s in syms); t = min(s[1][1] for s in syms)
-    r = max(s[1][2] for s in syms); b = max(s[1][3] for s in syms)
     region = ink[t:b, l:r]
     stroke = slant = None
     if region.size and region.any():
@@ -694,14 +1085,17 @@ def finish_line(syms, ink, off, dpi):
             "slant": slant, "conf": round(float(np.mean([s[2] for s in syms])), 1)}
 
 
-def ocr_region(api, img, bbox, dpi, pad):
+def ocr_region(api, img, bbox, dpi, pad, scale=1.0, skew=0.0):
+    """OCR of one region. scale > 1 enlarges the crop before recognition (small print and small
+    superscripts are read much better at x-height >= ~25 px); all boxes are mapped back."""
     from tesserocr import RIL
     l, t, r, b = [int(v) for v in bbox]
     l, t = max(l - pad, 0), max(t - pad, 0)
     r, b = min(r + pad, img.width), min(b + pad, img.height)
     crop = img.crop((l, t, r, b))
     ink = cv2.threshold(np.array(crop), 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
-    api.SetImage(crop)
+    work = crop if scale == 1.0 else crop.resize((int(crop.width * scale), int(crop.height * scale)), Image.BICUBIC)
+    api.SetImage(work)
     api.Recognize()
     ri = api.GetIterator()
     if ri is None:
@@ -713,15 +1107,30 @@ def ocr_region(api, img, bbox, dpi, pad):
         except RuntimeError:                         # "No text returned" for an empty symbol: skip it
             ch, box = None, None
         if ri.IsAtBeginningOf(RIL.TEXTLINE) and cur:
-            lines.append(finish_line(cur, ink, (l, t), dpi))
+            lines.append(finish_line(cur, ink, (l, t), dpi, skew))
             cur = []
         if ch and ch.strip() and box:
-            cur.append((ch.strip(), box, ri.Confidence(RIL.SYMBOL), ri.IsAtBeginningOf(RIL.WORD)))
+            if scale != 1.0:
+                box = tuple(int(round(v / scale)) for v in box)
+            box = (max(box[0], 0), max(box[1], 0), min(box[2], crop.width), min(box[3], crop.height))
+            if box[2] > box[0] and box[3] > box[1]:
+                cur.append((ch.strip(), box, ri.Confidence(RIL.SYMBOL), ri.IsAtBeginningOf(RIL.WORD)))
         if not ri.Next(RIL.SYMBOL):
             break
     if cur:
-        lines.append(finish_line(cur, ink, (l, t), dpi))
+        lines.append(finish_line(cur, ink, (l, t), dpi, skew))
     return lines
+
+
+def ocr_scale_for(cfg, page):
+    """'auto': enlarge so that the x-height (~0.4 x line pitch) reaches ~28 px."""
+    if cfg["ocr_scale"] != "auto":
+        return float(cfg["ocr_scale"])
+    pitch = page.get("line_pitch_px") or 0
+    if not pitch:
+        return 1.0
+    f = min(2.0, max(1.0, 28 / (0.4 * pitch)))
+    return 1.0 if f < 1.15 else round(f, 2)
 
 
 def stage_ocr(doc, profile):
@@ -729,6 +1138,13 @@ def stage_ocr(doc, profile):
     cfg = doc.cfg
     doc.ocr_dir.mkdir(parents=True, exist_ok=True)
     tessdata = cfg["tessdata"] or find_tessdata(cfg["ocr_lang"])
+    import os
+    if not os.path.isdir(tessdata):
+        raise RuntimeError(f"tessdata folder does not exist: {tessdata}")
+    miss = missing_languages(tessdata, cfg["ocr_lang"])
+    if miss:                                    # clearer than tesserocr's "Failed to init API"
+        raise RuntimeError(f"{tessdata} has no traineddata for {miss}; install it or change cfg['ocr_lang']")
+    doc.log(f"tesseract data: {tessdata}")
     with PyTessBaseAPI(path=tessdata, lang=cfg["ocr_lang"], psm=PSM.SINGLE_BLOCK) as api:
         for lp in sorted(doc.layout_dir.glob(f"{doc.doc_id}.p*.layout.json")):
             page = read_json(lp, doc)
@@ -738,17 +1154,19 @@ def stage_ocr(doc, profile):
             if cfg["reuse_existing"] and out.exists():
                 continue
             img = Image.open(doc.pages_dir / lp.name.replace(".layout.json", ".png")).convert("L")
+            scale, skew = ocr_scale_for(cfg, page), page.get("skew_tan", 0.0)
             for reg in page["regions"]:
-                label = reg["label"] if reg["label"] in OCR_LABELS else None
-                if label:
+                reg["label"] = norm_label(reg["label"])          # layout files from older runs: 'page_header' etc.
+                if reg["label"] in OCR_LABELS:
                     try:
-                        reg["lines"] = ocr_region(api, img, reg["bbox"], page["dpi"], cfg["ocr_pad"])
+                        reg["lines"] = ocr_region(api, img, reg["bbox"], page["dpi"], cfg["ocr_pad"], scale, skew)
                     except RuntimeError as e:             # one bad region must not stop the document
                         doc.log(f"ocr: page {page['page']} region {reg['id']} failed: {e}")
                         reg["lines"] = []
                         reg["flags"].append("ocr_failed")
+            page["ocr_scale"] = scale
             write_json(out, page, doc)
-            doc.log(f"ocr: page {page['page']}")
+            doc.log(f"ocr: page {page['page']} (scale {scale})")
 
 
 # ============================================================================
@@ -759,31 +1177,33 @@ TYPE_MAP = {"title": "title", "section-header": "heading", "page-header": "heade
             "page-footer": "header_footer", "footnote": "footnote", "text": "paragraph",
             "list-item": "list_item", "caption": "caption", "picture": "picture", "table": "table",
             "formula": "formula"}
-FLOW_TYPES = {"title", "heading", "paragraph", "list_item", "caption"}     # main text flow (for prev/next links)
+# Types created later by rules: note (end-of-article notes), abstract, abstract_heading, keywords, page_number.
 
 
-def region_margins(pg, reg):
-    """Left/right text margins of the column this region belongs to: left from regions with the same
-    label, right from the same label or body text (a short footnote block still gets the real column
-    width). 'Same column' = horizontal overlap > 60% of the joint width, so a full-width block (e.g.
-    an abstract) is NOT mixed into the margins of a single column -- that mistake once turned every
-    line of the right column into a 'paragraph'."""
+def region_edges(pg, reg):
+    """Left and right margin LINES (x = a + k*y) of the column the region belongs to, fitted over the
+    lines of all regions in that column. 'Same column' = horizontal overlap > 60% of the joint width, so
+    a full-width block (e.g. an abstract) is not mixed in. Left: regions with the same label. Right: the
+    same label plus body text, so a short footnote block still gets the real column width. The slope k
+    absorbs rotation and shear of the scan (see robust_edge)."""
     l0, r0 = reg["bbox"][0], reg["bbox"][2]
-    xs0, xs1, body1 = [], [], []
+    ys, x0s, x1s, hs, by, bx1 = [], [], [], [], [], []
     for o in pg["regions"]:
         if o["label"] not in (reg["label"], "text") or not o.get("lines"):
             continue
         ov = min(r0, o["bbox"][2]) - max(l0, o["bbox"][0])
-        if ov / max(max(r0, o["bbox"][2]) - min(l0, o["bbox"][0]), 1) > 0.6:
+        if ov / max(max(r0, o["bbox"][2]) - min(l0, o["bbox"][0]), 1) <= 0.6:
+            continue
+        for l in o["lines"]:
+            yc = (l["bbox"][1] + l["bbox"][3]) / 2
             if o["label"] == reg["label"]:
-                xs0 += [l["bbox"][0] for l in o["lines"]]
-                xs1 += [l["bbox"][2] for l in o["lines"]]
-            if o["label"] == "text":
-                body1 += [l["bbox"][2] for l in o["lines"]]
-    if not xs0:
+                ys.append(yc), x0s.append(l["bbox"][0]), x1s.append(l["bbox"][2]), hs.append(l["ref_h"])
+            elif o["label"] == "text":
+                by.append(yc), bx1.append(l["bbox"][2])
+    if not ys:
         return None
-    right = max(float(np.percentile(xs1, 90)), float(np.percentile(body1, 90)) if body1 else 0.0)
-    return float(np.percentile(xs0, 10)), right
+    h = float(np.median(hs))
+    return {"left": robust_edge(ys, x0s, "left", h), "right": robust_edge(ys + by, x1s + bx1, "right", h), "h": h}
 
 
 def join_lines(texts):
@@ -794,7 +1214,7 @@ def join_lines(texts):
     return out
 
 
-def build_block(page, reg, btype, lines, body_stroke, margins, low_conf):
+def build_block(page, reg, btype, lines, body_stroke, edges, low_conf):
     lines = [l for l in lines if l["text"].strip()]
     b = {"page": page["page"], "type": btype, "label": reg["label"], "region_id": reg["id"],
          "score": reg["score"], "bbox": reg["bbox"], "text": "", "font_size_pt": None, "bold": None,
@@ -812,10 +1232,11 @@ def build_block(page, reg, btype, lines, body_stroke, margins, low_conf):
     b["bbox"] = [min(l["bbox"][0] for l in lines), min(l["bbox"][1] for l in lines),
                  max(l["bbox"][2] for l in lines), max(l["bbox"][3] for l in lines)]
     b["text"] = join_lines([l["text"] for l in lines])
-    if margins and btype in ("paragraph", "footnote", "list_item"):
-        left, right = margins
+    if edges and btype in ("paragraph", "footnote", "list_item", "note"):
         first, last = lines[0], lines[-1]
-        b["indent"] = is_indent(first["bbox"][0], left, first["ref_h"])          # red line
+        yf, yl = (first["bbox"][1] + first["bbox"][3]) / 2, (last["bbox"][1] + last["bbox"][3]) / 2
+        b["indent"] = is_indent(first["bbox"][0], edge_at(edges["left"], yf), edges["h"])      # red line
+        left, right = edge_at(edges["left"], yl), edge_at(edges["right"], yl)
         b["last_line_fill"] = round(min((last["bbox"][2] - left) / max(right - left, 1), 1.0), 2)
         b["last_line_short"] = b["last_line_fill"] < SHORT_FILL
     b["font_size_pt"] = round(med([l["size_pt"] for l in lines]), 1)
@@ -823,19 +1244,18 @@ def build_block(page, reg, btype, lines, body_stroke, margins, low_conf):
     b["bold"] = bool(stroke and body_stroke and stroke > 1.25 * body_stroke)     # thicker than body text
     slants = [l["slant"] for l in lines if l["slant"] is not None]
     b["italic"] = bool(slants and np.mean([s >= 0.2 for s in slants]) > 0.5)
-    letters = [c for c in re.sub(r"<[^>]+>", "", b["text"]) if c.isalpha()]
+    letters = [c for c in plain(b["text"]) if c.isalpha()]
     b["all_caps"] = len(letters) >= 3 and all(c.isupper() for c in letters)
     b["ocr_conf"] = round(float(np.mean([l["conf"] for l in lines])), 1)
     if b["ocr_conf"] < low_conf:
         b["flags"].append("low_ocr_conf")
     b["_ys"] = [(l["bbox"][1] + l["bbox"][3]) / 2 for l in lines]
-    plain = re.sub(r"<[^>]+>", "", b["text"])
-    if btype == "header_footer" and PAGENUM_RE.match(plain):
+    if btype == "header_footer" and PAGENUM_RE.match(plain(b["text"])):
         b["type"] = "page_number"
-    if btype == "footnote":
+    if btype in ("footnote", "note"):
         b["marker"], b["text"] = parse_footnote_start(b["text"])
         if b["marker"] is None:
-            b["flags"].append("footnote_without_marker")
+            b["flags"].append(f"{btype}_without_marker")      # continuation of the previous one, or a missed mark
     else:
         refs = re.findall(r"<sup>(.*?)</sup>", b["text"])
         if refs:
@@ -867,124 +1287,156 @@ def order_and_number_lines(blocks, page_w):
 
 
 def add_links(doc, blocks):
-    """Sequential ids (doc_id.b000123) and relations between blocks."""
+    """Sequential ids (doc_id.b000123) and relations between blocks:
+    section (nearest heading), footnotes/notes <-> their marks in the text, continuations,
+    citations -> bibliography entries."""
     for n, b in enumerate(blocks, 1):
         b["seq"], b["id"] = n, f"{doc.doc_id}.b{n:06d}"
-    # previous/next in the main text flow (skips running headers, page numbers, footnotes, figures)
-    flow = [b for b in blocks if b["type"] in FLOW_TYPES]
-    for i, b in enumerate(flow):
-        b["prev_text"] = flow[i - 1]["id"] if i else None
-        b["next_text"] = flow[i + 1]["id"] if i + 1 < len(flow) else None
-    # current section = nearest preceding heading
+    by_id = {b["id"]: b for b in blocks}
     cur = None
     for b in blocks:
         if b["type"] in ("heading", "title"):
             cur = b["id"]
         b["section"] = cur
-    # footnotes: marker in body text <-> footnote block of the same page
+    # notes sections (end of an article): entries by marker; a note without marker continues the previous one
+    sections, cur_sec, prev = [], None, None
+    for b in blocks:
+        if b["type"] in HEAD_TYPES:
+            cur_sec, prev = None, None
+            if b["type"] == "heading" and NOTES_HEADING_RE.match(plain(b["text"])):
+                cur_sec = {"start": b["seq"], "entries": {}}
+                sections.append(cur_sec)
+        elif b["type"] == "note":
+            if cur_sec is None:
+                cur_sec = {"start": b["seq"], "entries": {}}
+                sections.append(cur_sec)
+            if b.get("marker"):
+                cur_sec["entries"].setdefault(b["marker"], b["id"])
+                prev = b
+            elif prev is not None:
+                b["continues"] = prev["id"]
+            else:
+                prev = b
+    # footnotes of a page first, then the notes section that follows the text
     last_fn = None
     for page in sorted({b["page"] for b in blocks}):
         pb = [b for b in blocks if b["page"] == page]
-        notes = [b for b in pb if b["type"] == "footnote"]
-        for n in notes:
+        foot = [b for b in pb if b["type"] == "footnote"]
+        for n in foot:
             if n.get("marker") is None and last_fn is not None:
-                n["continues"] = last_fn["id"]               # no marker: continuation of the previous footnote
+                n["continues"] = last_fn["id"]
             else:
                 last_fn = n
         for b in pb:
             for m in b.get("footnote_refs", []):
-                hit = next((n for n in notes if n.get("marker") == m and "footnote_of" not in n), None)
-                if hit:
-                    hit["footnote_of"] = b["id"]
+                hit = next((n for n in foot if n.get("marker") == m and "footnote_of" not in n), None)
+                if hit is None:
+                    sec = next((s for s in sections if s["start"] > b["seq"]), None)
+                    hit = by_id.get(sec["entries"].get(m)) if sec else None
+                if hit is not None:
+                    hit.setdefault("footnote_of", b["id"])
                     b.setdefault("footnotes", []).append(hit["id"])
                 else:
                     b["flags"].append("footnote_marker_unmatched")
-        for n in notes:
+        for n in foot:
             if n.get("marker") is not None and "footnote_of" not in n:
                 n["flags"].append("footnote_without_reference")
     # bibliography: entries of "Литература"/"References" sections, numbered "1." / "[1]"
-    sections, cur_sec, in_bib = [], None, False
+    bib, cur_sec = [], None
     for b in blocks:
-        if b["type"] == "heading":
-            in_bib = bool(BIB_HEADING_RE.match(re.sub(r"<[^>]+>", "", b["text"])))
-            cur_sec = {"start": b["seq"], "entries": {}} if in_bib else None
-            if in_bib:
-                sections.append(cur_sec)
-        elif in_bib and b["type"] in ("paragraph", "list_item"):
+        if b["type"] in HEAD_TYPES:
+            cur_sec = None
+            if b["type"] == "heading" and BIB_HEADING_RE.match(plain(b["text"])):
+                cur_sec = {"start": b["seq"], "entries": {}}
+                bib.append(cur_sec)
+        elif cur_sec is not None and b["type"] in ("paragraph", "list_item"):
             m = BIB_ENTRY_RE.match(b["text"])
             if m:
                 b["bib_num"] = int(m.group(1))
                 cur_sec["entries"][int(m.group(1))] = b["id"]
-    if sections:
+    if bib:
         for b in blocks:
-            if b["type"] in ("paragraph", "list_item", "caption") and "bib_num" not in b:
+            if b["type"] in ("paragraph", "abstract", "list_item", "caption") and "bib_num" not in b:
                 nums = citation_numbers(b["text"])
                 if nums:
-                    sec = next((s for s in sections if s["start"] > b["seq"]), sections[-1])   # nearest list after the text
+                    sec = next((s for s in bib if s["start"] > b["seq"]), bib[-1])      # nearest list after the text
                     b["cites"] = [{"num": n, "target": sec["entries"].get(n)} for n in nums]
                     if any(c["target"] is None for c in b["cites"]):
                         b["flags"].append("citation_target_missing")
 
 
-def page_qc(doc, ocr_pages, textlayer, profile):
-    """Control of OCR against the embedded text layer (only if the layer is good): share of layer words
-    that were found in our OCR text of the page. Low recall = something may be lost."""
-    if profile["textlayer"]["verdict"] != "good":
-        return {}
-    norm = lambda t: set(w for w in re.findall(r"\w+", t.lower().replace("ё", "е")) if len(w) >= 3)
-    qc = {}
-    for pg in ocr_pages:
-        layer = norm(textlayer["pages"][pg["page"] - 1])
-        ours = norm(" ".join(l["text"] for r in pg["regions"] for l in r.get("lines", [])))
-        if len(layer) >= 20:
-            qc[pg["page"]] = round(len(layer & ours) / len(layer), 2)
-    return qc
-
-
 def stage_structure(doc, profile):
     cfg = doc.cfg
-    ocr_pages = [read_json(p, doc) for p in sorted(doc.ocr_dir.glob(f"{doc.doc_id}.p*.ocr.json"))]
+    ocr_pages = []
+    for p in sorted(doc.ocr_dir.glob(f"{doc.doc_id}.p*.ocr.json")):
+        pg = read_json(p, doc)
+        for r in pg["regions"]:
+            r["label"] = norm_label(r["label"])               # older files may have 'page_header' etc.
+        ocr_pages.append(pg)
     body = [l["stroke"] for pg in ocr_pages for r in pg["regions"] if r["label"] == "text"
             for l in r.get("lines", []) if l["stroke"]]
     body_stroke = med(body)                       # reference stroke thickness of ordinary text
     all_blocks, pages_info = [], []
+    notes = {"on": False, "last": None}           # inside a notes section (after a 'Примечания' heading)?
     for pg in ocr_pages:
-        blocks = []
+        blocks, slopes = [], []
         for reg in pg["regions"]:
-            btype = TYPE_MAP.get(reg["label"], "other")
-            lines = reg.get("lines", [])
-            margins = region_margins(pg, reg) if lines else None
-            if lines and margins and btype in ("paragraph", "footnote"):
-                groups = split_paragraphs(lines, margins[0], btype == "footnote")
+            label, lines = reg["label"], reg.get("lines", [])
+            btype = TYPE_MAP.get(label, "other")
+            head = plain(" ".join(l["text"] for l in lines)).strip() if lines else ""
+            if len(head) < 60 and NOTES_HEADING_RE.match(head) and label in ("section-header", "title", "text"):
+                notes.update(on=True, last=None)      # a notes section starts
+            elif btype in ("heading", "title") and lines:
+                notes.update(on=False, last=None)     # any other heading ends it
+            if notes["on"] and lines and label in ("text", "list-item", "footnote"):
+                btype = "note"
+            edges = region_edges(pg, reg) if lines else None
+            if lines and btype == "note":
+                groups = split_notes(lines, notes)
+            elif lines and edges and btype in ("paragraph", "footnote"):
+                groups = split_paragraphs(lines, edges, btype == "footnote")
             else:
                 groups = [lines]
+            if edges and label == "text" and len(lines) >= 6:
+                slopes.append(edges["left"][1])
             for g in groups:
-                b = build_block(pg, reg, btype, g, body_stroke, margins, cfg["low_conf_threshold"])
+                b = build_block(pg, reg, btype, g, body_stroke, edges, cfg["low_conf_threshold"])
                 if btype == "other":
                     b["flags"].append("unknown_region_label")
                 blocks.append(b)
+        infer_sups(blocks)
         two = order_and_number_lines(blocks, pg["width"])
         pages_info.append({"page": pg["page"], "width": pg["width"], "height": pg["height"], "dpi": pg["dpi"],
                            "two_columns": two, "regions": len(pg["regions"]),
+                           "skew_deg": pg.get("skew_deg"),
+                           "edge_slope": round(float(np.median(slopes)), 4) if slopes else None,
                            "recovered_by_detector": pg.get("recovered_by_detector", 0),
                            "added_by_geometry": pg.get("added_by_geometry", 0)})
         all_blocks += blocks
+    mark_front_matter(all_blocks)
     heading_levels(all_blocks)
     add_links(doc, all_blocks)
+    qc = {}
+    if profile["toc"]["items"]:                           # the PDF outline is only a control
+        qc["outline_check"] = check_outline(all_blocks, profile["toc"]["items"])
+        if not profile["toc"]["valid"]:
+            qc["outline_check"]["warnings"].append("the outline itself looks doubtful (service entries, wrong order)")
+    printed = parse_printed_contents(ocr_pages, all_blocks)
+    if printed:
+        qc["contents_check"] = printed.pop("check")
     for b in all_blocks:
         b.pop("_ys", None)
         if not b["flags"]:
             b.pop("flags")
-    textlayer = read_json(doc.textlayer_path, doc) if doc.textlayer_path.exists() else None
-    qc = page_qc(doc, ocr_pages, textlayer, profile) if textlayer else {}
-    suspicious = sorted(p for p, r in qc.items() if r < TL_RECALL_MIN)
     flagged = sum(1 for b in all_blocks if b.get("flags"))
     write_json(doc.final_path, {"pipeline_version": PIPELINE_VERSION, "profile": profile, "pages": pages_info,
-                                "qc": {"textlayer_recall": qc, "pages_to_check": suspicious},
-                                "blocks": all_blocks}, doc)
+                                "qc": qc, "printed_contents": printed, "blocks": all_blocks}, doc)
     doc.log(f"structure: {len(all_blocks)} blocks, {flagged} flagged for review -> {doc.final_path}")
-    if suspicious:
-        doc.log(f"WARNING: OCR text may have gaps compared to the text layer on pages {suspicious[:20]}")
+    for key, chk in qc.items():
+        for w in chk["warnings"]:
+            doc.log(f"WARNING ({key}): {w}")
+    if printed:
+        doc.log(f"printed contents: {len(printed['entries'])} entries on pages {printed['pages']}")
 
 
 # ============================================================================
@@ -1022,9 +1474,10 @@ def process_document(pdf, cfg):
 def run(user_cfg):
     cfg = {**DEFAULTS, **user_cfg}
     cfg["cleanup"] = {**DEFAULTS["cleanup"], **user_cfg.get("cleanup", {})}
+    cfg["output_dir"] = str(Path(cfg["output_dir"]).expanduser())      # "~/results" works; absolute paths too
     files = []
     for item in cfg["input"]:
-        p = Path(item)
+        p = Path(item).expanduser()
         files += sorted(p.rglob("*.pdf")) if p.is_dir() else [p]
     Path(cfg["output_dir"]).mkdir(parents=True, exist_ok=True)
     failures = Path(cfg["output_dir"]) / "failures.log"

@@ -16,6 +16,7 @@ Usage (inputs: *.blocks.json files and/or folders searched recursively):
   python blocks2md.py out/ --mode both --outdir md/         # doc + pages versions into one folder
   python blocks2md.py out/x/x.blocks.json --name source     # file name from the original PDF name
   python blocks2md.py out/ --front-matter                   # add a YAML header with document information
+  python blocks2md.py out/ --explain                        # also write <name>.merge.log (paragraph merge decisions)
 Output names: <name>.md (doc mode) and <name>.pages.md (pages mode); <name> = doc_id (default) or source PDF name.
 """
 import argparse
@@ -92,8 +93,9 @@ def attach_notes(block, notes):
 # ----------------------------------------------------------------------------
 
 def heading_level(b, levels):
-    s, n = b.get("heading_level_by_style"), b.get("heading_level_by_numbering")
-    lv = (n or s) if levels == "auto" else (s if levels == "style" else n)
+    """Level from the pipeline json: formatting (default), numbering or the PDF outline."""
+    f, n, o = b.get("heading_level"), b.get("heading_level_by_numbering"), b.get("toc_level")
+    lv = (f or n or o) if levels == "auto" else {"formatting": f, "numbering": n, "outline": o}.get(levels)
     return min((lv or 1) + 1, 6)             # H1 is reserved for the document title
 
 
@@ -118,23 +120,30 @@ def starts_lower(text):
 
 
 def should_merge(par, b, use_indent):
-    """Decide whether block b continues the open paragraph par. Leans towards merging."""
+    """Decide whether block b continues the open paragraph par. Leans towards merging.
+    Returns (decision, reason); the reasons are written by --explain."""
     if b["type"] not in MERGEABLE or re.match(r"\s*[^\W\d_]\)|\s*\d+[.)]\s", b["text"]):
-        return False                                      # not mergeable, or an enumerator "а)" / "1."
+        return False, "next block is not a paragraph, or starts with an enumerator"
+    if par.get("btype") != b["type"]:
+        return False, "different block types (e.g. paragraph and abstract)"
     complete = sentence_complete(par["text"])
     indent, short = b.get("indent"), par.get("last_short")
     if starts_lower(b["text"]):
         if re.search(r"\w-$", par["text"]):
-            return True                                   # word split across blocks
-        return not (complete and indent is True)          # red line after a finished sentence
-    if indent is True or short is True:
-        return False                                      # red line, or previous paragraph ended short
+            return True, "word hyphenated across the break"
+        if complete and indent is True:
+            return False, "lowercase start, but the previous sentence is complete and the next block has a red line"
+        return True, "lowercase start"
+    if indent is True:
+        return False, "red line"
+    if short is True:
+        return False, "previous paragraph ended with a short line"
     if use_indent and indent is False and short is False:
-        return True                                       # no red line after a full-width last line
-    return not complete                                   # unfinished sentence, no layout evidence
+        return True, "no red line after a full-width last line"
+    return (not complete), ("previous sentence is unfinished" if not complete else "previous sentence is complete")
 
 
-def build(blocks, mode, levels, keep_running):
+def build(blocks, mode, levels, keep_running, explain=None):
     notes = collect_footnotes(blocks)
     # Does this document mark paragraphs with a red line? If not, the indent signal is useless.
     known = [b["indent"] for b in blocks if b["type"] == "paragraph" and b.get("indent") is not None]
@@ -159,7 +168,20 @@ def build(blocks, mode, levels, keep_running):
             if t in ("picture", "table", "formula"):   # these do not break a paragraph
                 elems.append({"kind": "object", "type": t, "page": page})
                 continue
+            if not b["text"].strip():                  # empty or unrecognised block: neither printed nor a break
+                continue
+            if t == "note":                            # note at the end of an article: a list entry
+                if b.get("continues") and elems and elems[-1].get("kind") == "note":
+                    elems[-1]["text"] = glue(elems[-1]["text"], b["text"])
+                else:
+                    elems.append({"kind": "note", "marker": b.get("marker"), "text": b["text"]})
+                continue
             nts = attach_notes(b, notes)
+            merge = False
+            if mode == "doc" and open_par and t in MERGEABLE:
+                merge, why = should_merge(open_par, b, use_indent)
+                if explain is not None:
+                    explain.append(f"{open_par['id']} + {b.get('id')}: {'MERGED' if merge else 'separate'} ({why})")
             if t in HEADINGS:
                 level = 1 if t == "title" else heading_level(b, levels)
                 elems.append({"kind": "heading", "level": level, "text": b["text"], "notes": nts})
@@ -169,12 +191,14 @@ def build(blocks, mode, levels, keep_running):
             elif t == "list_item":
                 elems.append({"kind": "list", "text": b["text"], "notes": nts})
                 open_par = None
-            elif mode == "doc" and open_par and should_merge(open_par, b, use_indent):
+            elif merge:
                 open_par["text"] = glue(open_par["text"], b["text"])
                 open_par["notes"] += nts
                 open_par["last_short"] = b.get("last_line_short")
+                open_par["id"] = b.get("id")
             else:
-                el = {"kind": "par", "text": b["text"], "notes": nts, "last_short": b.get("last_line_short")}
+                el = {"kind": "par", "text": b["text"], "notes": nts, "last_short": b.get("last_line_short"),
+                      "id": b.get("id"), "btype": t}
                 elems.append(el)
                 open_par = el if t in MERGEABLE else None
         orphans = [e for e in notes.get(page, []) if not e[2]]
@@ -211,6 +235,8 @@ def render(elems, fn_style, page_format):
         elif k == "running":
             label = "page number" if e["type"] == "page_number" else "running header/footer"
             out.append(f"*[{label}] {esc(e['text'])}*")
+        elif k == "note":
+            out.append(f"- [{e['marker']}] {esc(e['text'])}" if e["marker"] else f"- {esc(e['text'])}")
         elif k == "object":
             out.append(f"> *[{e['type']} on page {e['page']}]*")
         elif k == "orphans":
@@ -238,7 +264,7 @@ def front_matter(data):
             "author": m.get("Author"), "pages": p.get("pages"), "nature": p.get("nature"),
             "textlayer": p.get("textlayer", {}).get("verdict"), "blocks": len(data.get("blocks", [])),
             "blocks_flagged": sum(1 for b in data.get("blocks", []) if b.get("flags")),
-            "pages_to_check": data.get("qc", {}).get("pages_to_check")}
+            "warnings": [w for chk in data.get("qc", {}).values() for w in chk.get("warnings", [])]}
     fmt = lambda v: str(v) if isinstance(v, (int, float)) else json.dumps(v, ensure_ascii=False) \
         if isinstance(v, list) else f'"{clean(v)}"'
     return "---\n" + "\n".join(f"{k}: {fmt(v)}" for k, v in rows.items() if v not in (None, "", [])) + "\n---\n\n"
@@ -254,7 +280,7 @@ def output_name(data, json_path, naming):
 
 
 def convert_file(json_path, outdir=None, modes=("doc",), levels="auto", footnotes="details",
-                 front=False, naming="doc_id", drop_running=False, page_format="Start of page {n}"):
+                 front=False, naming="doc_id", drop_running=False, page_format="Start of page {n}", explain=False):
     """One pipeline json -> one or two Markdown files. Returns the written paths."""
     json_path = Path(json_path)
     with open(json_path, encoding="utf-8") as f:
@@ -265,7 +291,10 @@ def convert_file(json_path, outdir=None, modes=("doc",), levels="auto", footnote
     name, written = output_name(data, json_path, naming), []
     for mode in modes:
         keep_running = mode == "pages" and not drop_running
-        md = render(build(blocks, mode, levels, keep_running), footnotes, page_format)
+        log = [] if explain and mode == "doc" else None
+        md = render(build(blocks, mode, levels, keep_running, log), footnotes, page_format)
+        if log is not None:
+            (folder / f"{name}.merge.log").write_text("\n".join(log) + "\n", encoding="utf-8")
         if front and isinstance(data, dict):
             md = front_matter(data) + md
         path = folder / (f"{name}.md" if mode == "doc" else f"{name}.pages.md")
@@ -304,12 +333,13 @@ if __name__ == "__main__":
     ap.add_argument("--name", choices=["doc_id", "source"], default="doc_id", dest="naming")
     ap.add_argument("--front-matter", action="store_true", dest="front")
     ap.add_argument("--footnotes", choices=["details", "md"], default="details")
-    ap.add_argument("--levels", choices=["auto", "style", "numbering"], default="auto",
+    ap.add_argument("--levels", choices=["auto", "formatting", "numbering", "outline"], default="auto",
                     help="which heading level estimate to use")
+    ap.add_argument("--explain", action="store_true", help="write <name>.merge.log: why paragraphs were merged or not")
     ap.add_argument("--drop-running", action="store_true",
                     help="pages mode: also drop headers/footers/page numbers")
     ap.add_argument("--page-format", default="Start of page {n}")
     a = ap.parse_args()
     convert_many(a.inputs, outdir=a.outdir, modes=("doc", "pages") if a.mode == "both" else (a.mode,),
                  levels=a.levels, footnotes=a.footnotes, front=a.front, naming=a.naming,
-                 drop_running=a.drop_running, page_format=a.page_format)
+                 drop_running=a.drop_running, page_format=a.page_format, explain=a.explain)
