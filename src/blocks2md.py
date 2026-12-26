@@ -62,17 +62,22 @@ def esc(text, lead=False):
 # ----------------------------------------------------------------------------
 
 def collect_footnotes(blocks):
-    """page -> list of [marker, text, used]. A footnote block without a marker
-    continues the previous footnote (also across pages)."""
-    notes, last = defaultdict(list), None
+    """page -> list of [marker, text, used]. A footnote block that the pipeline marked as the continuation
+    of an earlier footnote ('continues' = its id) is glued to that footnote; every other footnote without
+    a marker stays a footnote of its own (and is printed as an unmatched one, never lost)."""
+    notes, by_id = defaultdict(list), {}
     for b in blocks:
         if b["type"] != "footnote":
             continue
-        if b.get("marker") is None and last is not None:
-            last[1] = glue(last[1], b["text"])
+        target = by_id.get(b.get("continues"))
+        if target is not None:
+            target[1] = glue(target[1], b["text"])
+            by_id[b.get("id")] = target
             continue
-        last = [b.get("marker"), b["text"], False]
-        notes[b["page"]].append(last)
+        entry = [b.get("marker"), b["text"], False]
+        notes[b["page"]].append(entry)
+        if b.get("id") is not None:
+            by_id[b["id"]] = entry
     return notes
 
 
@@ -164,6 +169,8 @@ def build(blocks, mode, levels, keep_running, explain=None):
             if t in RUNNING:
                 if keep_running:
                     elems.append({"kind": "running", "type": t, "text": b["text"]})
+                elif explain is not None and len(plain(b["text"])) > 60:      # a long text dropped as a running header/footer
+                    explain.append(f"DROPPED {t} {b.get('id')}: {plain(b['text'])[:90]}")
                 continue
             if t in ("picture", "table", "formula"):   # these do not break a paragraph
                 elems.append({"kind": "object", "type": t, "page": page})

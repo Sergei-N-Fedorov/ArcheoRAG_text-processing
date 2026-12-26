@@ -19,6 +19,7 @@ Requirements (Colab):
 import difflib
 import hashlib
 import json
+import math
 import re
 import shutil
 import statistics as st
@@ -31,7 +32,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageFilter
 
-PIPELINE_VERSION = "1.1"
+PIPELINE_VERSION = "1.2"
 
 # ============================================================================
 # 0. CONFIGURATION DEFAULTS (override in run_pipeline.py)
@@ -102,6 +103,10 @@ INDENT_MIN, INDENT_MAX = 0.8, 4.0   # red line = first-line shift of 0.8..4 line
 SHORT_FILL = 0.75                   # last line shorter than 75% of the text width counts as "short"
 WIDE_FRACTION = 0.55                # block wider than 55% of the page = spans all columns
 MAX_EDGE_SLOPE = 0.03               # page margins may drift at most 3% (shear/rotation of the scan)
+SKEW_DEAD_DEG = 0.1                 # tilt below this is measurement noise and is treated as 0 (dead zone)
+SKEW_WARN_DEG = 0.3                 # a tilt above this is reported in qc
+EDGE_DEAD = math.tan(math.radians(SKEW_DEAD_DEG))      # the same dead zone as a margin slope
+EDGE_WARN = math.tan(math.radians(SKEW_WARN_DEG))
 FN_START = re.compile(r"^(<sup>|[*†‡])")        # a footnote line that starts with a marker
 PAGENUM_RE = re.compile(r"^[\s\-–—.]*\d{1,4}[\s\-–—.]*$")
 
@@ -118,9 +123,13 @@ def is_indent(x0, left, h):
 
 def robust_edge(ys, xs, side, h):
     """Left or right text margin as a straight line x = a + k*y (k = drift of the scan: rotation or shear).
-    Theil-Sen slope (median of pairwise slopes, immune to indented / short lines), intercept from the
-    outermost 60% of the lines, one trimmed least-squares refinement. Returns (a, k)."""
+    Theil-Sen slope (median of pairwise slopes, immune to indented / short lines); the intercept is the
+    outermost LEVEL of line starts (12th / 88th percentile), not a median, so that hanging indents, where
+    the flush lines may be a minority, still give the true margin; then one least-squares refinement on
+    the lines that sit on that level. A slope below the dead zone (EDGE_DEAD, ~0.1 deg) is measurement
+    noise and is set to 0. Returns (a, k)."""
     ys, xs = np.asarray(ys, float), np.asarray(xs, float)
+    pct = 12 if side == "left" else 88
     if len(xs) < 4:
         return float(np.percentile(xs, 10 if side == "left" else 90)), 0.0
     idx = np.linspace(0, len(xs) - 1, min(len(xs), 120)).astype(int)
@@ -128,14 +137,18 @@ def robust_edge(ys, xs, side, h):
     slopes = [(xf[j] - xf[i]) / (yf[j] - yf[i]) for i in range(len(yf)) for j in range(i + 1, len(yf))
               if abs(yf[j] - yf[i]) > 3 * h]
     k = float(np.clip(np.median(slopes), -MAX_EDGE_SLOPE, MAX_EDGE_SLOPE)) if len(slopes) >= 3 else 0.0
-    r = xs - k * ys
-    keep = r <= np.percentile(r, 60) if side == "left" else r >= np.percentile(r, 40)
-    a = float(np.median(r[keep]))
+    a = float(np.percentile(xs - k * ys, pct))
     near = np.abs(xs - (a + k * ys)) < 0.5 * h
     if near.sum() >= 4:
         k2, a2 = np.polyfit(ys[near], xs[near], 1)
         if abs(k2) <= MAX_EDGE_SLOPE:
             k, a = float(k2), float(a2)
+    if abs(k) < EDGE_DEAD:                                   # dead zone: no drift
+        k = 0.0
+        a = float(np.percentile(xs, pct))
+        near = np.abs(xs - a) < 0.5 * h
+        if near.sum() >= 3:
+            a = float(np.median(xs[near]))
     return a, k
 
 
@@ -143,20 +156,121 @@ def edge_at(edge, y):
     return edge[0] + edge[1] * y
 
 
-def split_paragraphs(lines, edges, footnote=False):
-    """Paragraph borders inside one region: a new paragraph starts at an indented line (indent measured
-    from the margin LINE at that height, so a drifting scan does not create false paragraphs);
-    footnotes: also at a line that begins with a marker."""
-    groups = [[lines[0]]]
-    for l in lines[1:]:
+# ---- paragraph borders: first-line indent OR hanging indent ----------------------------------
+TERMINAL_RE = re.compile(r"[.!?…»”\")\]]$")        # a line that ends like the end of a paragraph / entry
+
+
+def line_end_score(prev, edges):
+    """Independent evidence that a paragraph (or an entry) ended with this line: 1.0 if the line is short
+    (strong: a paragraph almost always ends with a short line), 0.5 if it only ends with terminal
+    punctuation (weak: wrapped lines of a bibliography often end with 'с.', 'г.'), else 0."""
+    yc = (prev["bbox"][1] + prev["bbox"][3]) / 2
+    left, right = edge_at(edges["left"], yc), edge_at(edges["right"], yc)
+    if (prev["bbox"][2] - left) / max(right - left, 1) < SHORT_FILL:
+        return 1.0
+    return 0.5 if TERMINAL_RE.search(plain(prev["text"]).rstrip()) else 0.0
+
+
+def line_ends_paragraph(prev, edges):
+    return line_end_score(prev, edges) > 0
+
+
+def style_counts(lines, edges):
+    """Evidence for the paragraph style of a region: for every line after the first, is it SHIFTED right
+    of the margin (indent) or FLUSH with it, and does the previous line end a paragraph?
+    Returns [shifted, shifted_after_end, flush, flush_after_end] (the 'after end' counts are weighted
+    by line_end_score)."""
+    c = [0, 0, 0, 0]
+    for prev, l in zip(lines, lines[1:]):
         yc = (l["bbox"][1] + l["bbox"][3]) / 2
-        new = is_indent(l["bbox"][0], edge_at(edges["left"], yc), edges["h"]) or \
-            (footnote and FN_START.match(l["text"]))
+        dx = l["bbox"][0] - edge_at(edges["left"], yc)
+        ok = line_end_score(prev, edges)
+        if is_indent(l["bbox"][0], edge_at(edges["left"], yc), edges["h"]):
+            c[0] += 1
+            c[1] += ok
+        elif abs(dx) <= INDENT_MIN * edges["h"]:
+            c[2] += 1
+            c[3] += ok
+    return c
+
+
+def decide_style(c):
+    """'indent'  = paragraphs start with a shifted first line (classic text);
+    'hanging' = entries start with a flush line, continuation lines are shifted (index, bibliography, notes);
+    None      = the evidence is contradictory: do not split by indentation.
+    The style whose line starts are preceded by a paragraph end more often wins; the numbers of flush and
+    shifted lines do not matter (in a bibliography the first lines may be a minority)."""
+    sn, sok, fn, fok = c
+    if sn == 0:
+        return "indent"                                   # nothing is shifted: indentation splits nothing
+    rs = sok / sn
+    rf = fok / fn if fn else 0.0
+    if sn >= 2 and rs >= 0.5 and rs >= rf + 0.2:
+        return "indent"
+    if fn >= 2 and rf >= 0.5 and rf >= rs + 0.2:
+        return "hanging"
+    return None
+
+
+def paragraph_styles(ocr_pages):
+    """Style per (page, label), pooled over the page; too little evidence there -> pooled over the document."""
+    page_c, doc_c = {}, {}
+    for pg in ocr_pages:
+        for reg in pg["regions"]:
+            edges = pg["_edges"].get(reg["id"])
+            lines = [l for l in reg.get("lines", []) if not l.get("dup")]
+            if edges and reg["label"] in ("text", "list-item", "footnote") and len(lines) >= 2:
+                c = style_counts(lines, edges)
+                for key, store in (((pg["page"], reg["label"]), page_c), (reg["label"], doc_c)):
+                    acc = store.setdefault(key, [0, 0, 0, 0])
+                    for i in range(4):
+                        acc[i] += c[i]
+    styles = {}
+    for (page, label), c in page_c.items():
+        s = decide_style(c)
+        if (s is None or c[0] + c[2] < 3) and doc_c.get(label):
+            s = decide_style(doc_c[label])
+        styles[(page, label)] = s
+    return styles
+
+
+def split_paragraphs(lines, edges, style, footnote=False):
+    """Paragraph / entry borders inside one region. A border needs TWO things: the line looks like a start
+    (indent style: shifted line; hanging style: flush line) AND the previous line ends a paragraph (short
+    or terminal punctuation). One kind of evidence is not enough: it is better to leave two paragraphs
+    together than to tear one apart. Footnotes also start at a line that begins with a marker."""
+    groups = [[lines[0]]]
+    for prev, l in zip(lines, lines[1:]):
+        yc = (l["bbox"][1] + l["bbox"][3]) / 2
+        shifted = is_indent(l["bbox"][0], edge_at(edges["left"], yc), edges["h"])
+        if footnote and FN_START.match(l["text"]):
+            new = True
+        elif style == "indent":
+            new = shifted and line_ends_paragraph(prev, edges)
+        elif style == "hanging":
+            new = (not shifted) and line_ends_paragraph(prev, edges)
+        else:
+            new = False
         if new:
             groups.append([l])
         else:
             groups[-1].append(l)
     return groups
+
+
+def line_runs(lines):
+    """Consecutive runs of lines that were not removed as duplicates of lines of another region."""
+    runs, cur = [], []
+    for l in lines:
+        if l.get("dup"):
+            if cur:
+                runs.append(cur)
+            cur = []
+        else:
+            cur.append(l)
+    if cur:
+        runs.append(cur)
+    return runs
 
 
 def parse_footnote_start(text):
@@ -188,20 +302,177 @@ def split_notes(lines, state):
 
 
 def column_of_blocks(blocks, page_w):
-    """Column number per block: 0 = spanning/running, 1 = left or only column, 2 = right column."""
-    wide = lambda b: b["bbox"][2] - b["bbox"][0] >= WIDE_FRACTION * page_w
+    """Columns and spanning blocks of one page.
+    Two columns = narrow blocks stand SIDE BY SIDE (one left, one right of the centre, overlapping
+    vertically); one block per column is enough. The gutter is the empty strip between them. A block that is
+    wide OR crosses the gutter (a centred heading such as 'ВВЕДЕНИЕ') spans the columns: column 0.
+    Column numbers: 0 = spanning/running, 1 = left or only column, 2 = right column."""
+    narrow = [b for b in blocks if b["type"] not in ("header_footer", "page_number")
+              and b["bbox"][2] - b["bbox"][0] < WIDE_FRACTION * page_w]
+    c = page_w / 2
     cx = lambda b: (b["bbox"][0] + b["bbox"][2]) / 2
-    nl = sum(1 for b in blocks if not wide(b) and cx(b) < page_w / 2)
-    nr = sum(1 for b in blocks if not wide(b) and cx(b) >= page_w / 2)
-    two_cols = nl >= 2 and nr >= 2
-    for b in blocks:
-        if not two_cols:
+    left = [b for b in narrow if cx(b) < c and b["bbox"][2] <= c + 0.05 * page_w]
+    right = [b for b in narrow if cx(b) >= c and b["bbox"][0] >= c - 0.05 * page_w]
+    overlap = lambda a, b: min(a["bbox"][3], b["bbox"][3]) - max(a["bbox"][1], b["bbox"][1]) >= \
+        0.3 * min(a["bbox"][3] - a["bbox"][1], b["bbox"][3] - b["bbox"][1])
+    two_cols = any(overlap(a, b) for a in left for b in right)
+    if not two_cols:
+        for b in blocks:
             b["column"] = 1
-        elif wide(b) or b["type"] in ("header_footer", "page_number"):
+        return False
+    g_lo = float(np.percentile([b["bbox"][2] for b in left], 90))
+    g_hi = float(np.percentile([b["bbox"][0] for b in right], 10))
+    if g_lo >= g_hi:
+        g_lo, g_hi = c - 0.01 * page_w, c + 0.01 * page_w
+    mid = (g_lo + g_hi) / 2
+    for b in blocks:
+        wide = b["bbox"][2] - b["bbox"][0] >= WIDE_FRACTION * page_w
+        crosses = b["bbox"][0] < g_lo and b["bbox"][2] > g_hi
+        if wide or crosses or b["type"] in ("header_footer", "page_number"):
             b["column"] = 0
         else:
-            b["column"] = 1 if cx(b) < page_w / 2 else 2
-    return two_cols
+            b["column"] = 1 if (b["bbox"][0] + b["bbox"][2]) / 2 < mid else 2
+    return True
+
+
+# ---- artifacts at the page edge ---------------------------------------------------------
+EDGE_TOUCH = 0.005         # "touches the edge" = within 0.5% of the page size from it
+EDGE_SMALL_W = 0.10        # ...and small: width <= 10% of the page width
+EDGE_SMALL_H = 0.03        # ...or height <= 3% of the page height
+EDGE_REAL_CONF = 75        # a small edge block survives if its OCR text is trustworthy (a page number)
+
+
+def is_edge_artifact(box, W, H):
+    """Spots, fingers, scanner borders: a small region that touches the page edge."""
+    x0, y0, x1, y1 = box
+    touches = x0 <= EDGE_TOUCH * W or y0 <= EDGE_TOUCH * H or x1 >= (1 - EDGE_TOUCH) * W or y1 >= (1 - EDGE_TOUCH) * H
+    small = (x1 - x0) <= EDGE_SMALL_W * W or (y1 - y0) <= EDGE_SMALL_H * H
+    return touches and small
+
+
+def drop_edge_blocks(blocks, W, H):
+    """Remove edge artifacts after OCR. A one-line text block is also 'small' by the height rule, so a block
+    with real, confidently read text (e.g. a page number on a tightly cropped scan) is kept."""
+    kept, n = [], 0
+    for b in blocks:
+        real = len(re.findall(r"\w", plain(b["text"]))) >= 1 and b.get("ocr_conf", 0) >= EDGE_REAL_CONF
+        if b["type"] != "group" and is_edge_artifact(b["bbox"], W, H) and not real:
+            n += 1
+        else:
+            kept.append(b)
+    return kept, n
+
+
+# ---- duplicated text from overlapping / nested regions -----------------------------------
+DUP_OVERLAP = 0.6          # two lines of different regions overlapping by > 60% are the same printed line
+SPECIFICITY = {"section-header": 3, "title": 3, "caption": 3, "footnote": 3, "page-header": 3, "page-footer": 3,
+               "list-item": 2, "text": 1}
+
+
+def dedupe_lines(regions):
+    """A printed line may be recognised in two regions (a text region that contains a list item, a
+    heading inside a paragraph region...). Each line is kept only where it fits best: the more specific
+    label (heading, caption, footnote... beat plain text), then the higher detector score, then the better
+    OCR confidence. The loser's line is marked dup; the region around it falls apart into runs, so a
+    heading inside a text region splits that region into 'before' and 'after'.
+    Returns {region id: number of lines removed}."""
+    items = [(r, l) for r in regions for l in r.get("lines", [])]
+    removed = Counter()
+    rank = lambda r, l: (SPECIFICITY.get(r["label"], 0), r["score"], l["conf"])
+    for i in range(len(items)):
+        ri, li = items[i]
+        for j in range(i + 1, len(items)):
+            rj, lj = items[j]
+            if rj is ri or li.get("dup") or lj.get("dup"):
+                continue
+            small = max(min(_area(li["bbox"]), _area(lj["bbox"])), 1)
+            if _inter(li["bbox"], lj["bbox"]) / small < DUP_OVERLAP:
+                continue
+            loser, owner = (lj, rj) if rank(ri, li) >= rank(rj, lj) else (li, ri)
+            loser["dup"] = True
+            removed[owner["id"]] += 1
+    return removed
+
+
+# ---- container regions: key-value-region, form, document-index -----------------------------
+CONTAINER_LABELS = {"key-value-region", "form", "document-index"}
+ROW_TYPES = ("paragraph", "list_item", "caption", "note")
+
+
+def link_containers(blocks):
+    """A container region groups smaller regions. It becomes an empty 'group' block (not recognised);
+    the blocks inside point to it (_parent -> 'parent' id). Children standing side by side in one row
+    (a name and its page numbers) are one record and are merged into one block. Text outside the
+    children was already turned into regions of its own by the coverage check of the layout stage."""
+    groups = [b for b in blocks if b["type"] == "group"]
+    if not groups:
+        return
+    owned = {}
+    for c in blocks:
+        if c["type"] == "group":
+            continue
+        best = None
+        for g in groups:
+            if _inter(c["bbox"], g["bbox"]) / max(_area(c["bbox"]), 1) >= 0.7 and \
+                    (best is None or _area(g["bbox"]) < _area(best["bbox"])):
+                best = g
+        if best is not None:
+            c["_parent"] = best["region_id"]
+            owned.setdefault(id(best), []).append(c)
+            if c.get("overlaps") and set(c["overlaps"]) <= {best["region_id"]}:     # overlap only with its container
+                c.pop("overlaps")
+                c["flags"] = [f for f in c["flags"] if f != "region_overlap"]
+    for g in groups:
+        kids = owned.get(id(g), [])
+        if g.get("overlaps") and set(g["overlaps"]) <= {k["region_id"] for k in kids}:
+            g.pop("overlaps")
+            g["flags"] = [f for f in g["flags"] if f != "region_overlap"]
+    drop = set()
+    for g in groups:
+        rows = []
+        for c in sorted(owned.get(id(g), []), key=lambda b: (b["bbox"][1], b["bbox"][0])):
+            for row in rows:
+                top = max(c["bbox"][1], min(r["bbox"][1] for r in row))
+                bot = min(c["bbox"][3], max(r["bbox"][3] for r in row))
+                hmin = min(c["bbox"][3] - c["bbox"][1], max(r["bbox"][3] for r in row) - min(r["bbox"][1] for r in row))
+                if bot - top >= 0.5 * hmin:
+                    row.append(c)
+                    break
+            else:
+                rows.append([c])
+        for row in rows:
+            if len(row) < 2 or any(c["type"] not in ROW_TYPES or not c["text"] for c in row):
+                continue
+            row.sort(key=lambda c: c["bbox"][0])
+            base = row[0]
+            base["text"] = " ".join(c["text"] for c in row)
+            base["bbox"] = [min(c["bbox"][0] for c in row), min(c["bbox"][1] for c in row),
+                            max(c["bbox"][2] for c in row), max(c["bbox"][3] for c in row)]
+            base["_ys"] = [y for c in row for y in c["_ys"]]
+            base["flags"] = sorted({f for c in row for f in c["flags"]} | {"row_merged"})
+            base["merged_regions"] = [c["region_id"] for c in row]
+            refs = [r for c in row for r in c.get("footnote_refs", [])]
+            if refs:
+                base["footnote_refs"] = refs
+            drop.update(id(c) for c in row[1:])
+    blocks[:] = [b for b in blocks if id(b) not in drop]
+
+
+# ---- footers that are really footnotes -------------------------------------------------------
+def retype_footers(blocks, page_h):
+    """A 'page footer' region that holds real text (several lines, a long text, a footnote marker) in the
+    lower part of the page is a footnote that the detector took for a running footer. Left as it is, its
+    text would be removed together with the running titles."""
+    for b in blocks:
+        if b["type"] != "header_footer" or not b["text"] or b["bbox"][1] < 0.6 * page_h:
+            continue
+        marker, rest = parse_footnote_start(b["text"])
+        t = plain(b["text"])
+        if len(b["_ys"]) >= 2 or len(t) >= 100 or (marker is not None and len(t) >= 30):
+            b["type"], b["marker"], b["text"] = "footnote", marker, rest
+            b["flags"].append("retyped_footer_as_footnote")
+            if marker is None:
+                b["flags"].append("footnote_without_marker")
 
 
 # ---- superscripts (stage 2 uses these constants) ----------------------------------
@@ -797,7 +1068,8 @@ def resolve_overlaps(regions):
     for n, r in enumerate(regs, 1):
         r["id"] = f"r{n:02d}"
     for a in regs:                                  # remaining overlaps are only reported
-        a["overlaps"] = [b["id"] for b in regs if b is not a and _inter(a["bbox"], b["bbox"]) > 0 and
+        a["overlaps"] = [b["id"] for b in regs if b is not a and CONTAINER_LABELS.isdisjoint((a["label"], b["label"]))
+                         and _inter(a["bbox"], b["bbox"]) > 0 and
                          _inter(a["bbox"], b["bbox"]) / min(_area(a["bbox"]), _area(b["bbox"])) > OVERLAP_FLAG]
         if a["overlaps"]:
             a["flags"].append("region_overlap")
@@ -881,6 +1153,8 @@ def uncovered_blobs(geo, regions):
     mask = np.zeros_like(ink)
     pad = int(0.3 * pitch)
     for r in regions:
+        if r["label"] in CONTAINER_LABELS:               # a container does not cover the text inside it
+            continue
         x0, y0, x1, y1 = [int(v * s) for v in r["bbox"]]
         mask[max(y0 - pad, 0):y1 + pad, max(x0 - pad, 0):x1 + pad] = 1
     rest = ink * (1 - mask)
@@ -896,7 +1170,7 @@ def uncovered_blobs(geo, regions):
 
 def blob_covered(blob, regions):
     """True if detector regions cover more than half of the blob area."""
-    return sum(_inter(blob, r["bbox"]) for r in regions) / max(_area(blob), 1) > 0.5
+    return sum(_inter(blob, r["bbox"]) for r in regions if r["label"] not in CONTAINER_LABELS) / max(_area(blob), 1) > 0.5
 
 
 def recover_blob(img, blob, threshold):
@@ -937,6 +1211,10 @@ def stage_layout(doc, profile):
         W, H = img.size
         geo = analyse_ink(np.array(img.convert("L")))
         skew, skew_spread = estimate_skew(geo["ink"])       # tilt of the text lines (used by OCR and stage 3)
+        if abs(np.degrees(np.arctan(skew))) < SKEW_DEAD_DEG:            # dead zone: below ~0.1 deg it is noise
+            skew = 0.0
+        if abs(np.degrees(np.arctan(skew_spread))) < SKEW_DEAD_DEG:
+            skew_spread = 0.0
         recovered = added = 0
         if cfg["coverage_check"]:
             regions = resolve_overlaps(regions)                       # clean first, then check coverage
@@ -945,7 +1223,7 @@ def stage_layout(doc, profile):
                 if new:
                     regions += new
                     recovered += 1
-                if not blob_covered(blob, regions):                             # 2) last resort: own region
+                if not blob_covered(blob, regions) and not is_edge_artifact(blob, W, H):    # 2) last resort: own region
                     pad = 0.3 * geo["pitch"] / geo["scale"]
                     box = [max(blob[0] - pad, 0), max(blob[1] - pad, 0), min(blob[2] + pad, W), min(blob[3] + pad, H)]
                     regions.append({"label": guess_label_for_own_region(box, W, H, geo["rules"]), "bbox": box,
@@ -1176,8 +1454,11 @@ def stage_ocr(doc, profile):
 TYPE_MAP = {"title": "title", "section-header": "heading", "page-header": "header_footer",
             "page-footer": "header_footer", "footnote": "footnote", "text": "paragraph",
             "list-item": "list_item", "caption": "caption", "picture": "picture", "table": "table",
-            "formula": "formula"}
+            "formula": "formula",
+            "key-value-region": "group", "form": "group", "document-index": "group"}
 # Types created later by rules: note (end-of-article notes), abstract, abstract_heading, keywords, page_number.
+# 'group' = container region (key-value-region, form, document-index): an empty block; the blocks inside
+# it point to it with the 'parent' field.
 
 
 def region_edges(pg, reg):
@@ -1195,6 +1476,8 @@ def region_edges(pg, reg):
         if ov / max(max(r0, o["bbox"][2]) - min(l0, o["bbox"][0]), 1) <= 0.6:
             continue
         for l in o["lines"]:
+            if l.get("dup"):
+                continue
             yc = (l["bbox"][1] + l["bbox"][3]) / 2
             if o["label"] == reg["label"]:
                 ys.append(yc), x0s.append(l["bbox"][0]), x1s.append(l["bbox"][2]), hs.append(l["ref_h"])
@@ -1219,10 +1502,10 @@ def build_block(page, reg, btype, lines, body_stroke, edges, low_conf):
     b = {"page": page["page"], "type": btype, "label": reg["label"], "region_id": reg["id"],
          "score": reg["score"], "bbox": reg["bbox"], "text": "", "font_size_pt": None, "bold": None,
          "italic": None, "all_caps": None, "flags": list(reg.get("flags", [])), "_ys": []}
-    if reg.get("source") == "geometry":
-        b["flags"].append("region_added_by_geometry")
     if reg.get("overlaps"):
         b["overlaps"] = reg["overlaps"]
+    if btype == "group":
+        return b                                          # container: empty, not recognised, its children point to it
     if btype in ("table", "picture", "formula", "other"):
         b["flags"].append("needs_content_recognition" if btype == "table" else "not_recognised")
         return b                                          # empty placeholder block, to be filled later
@@ -1264,17 +1547,18 @@ def build_block(page, reg, btype, lines, body_stroke, edges, low_conf):
 
 
 def order_and_number_lines(blocks, page_w):
-    """Reading order (spanning blocks split the page into bands; inside a band left column, then right)
-    and line numbers per column (all text lines of a column sorted by y, numbered from 1)."""
+    """Reading order and line numbers. Spanning blocks (column 0: headings, figures, tables, running
+    titles, centred words) cut the page into horizontal bands. The order is strictly top to bottom; inside
+    a band the left column comes first, then the right one. Line numbers: all text lines of a column,
+    sorted by y, numbered from 1."""
     two_cols = column_of_blocks(blocks, page_w)
-    group, keyed = 0, []
-    for b in sorted(blocks, key=lambda b: b["bbox"][1]):
-        if b["column"] == 0:
-            group += 1
-            keyed.append(((group, 0, b["bbox"][1]), b))
-            group += 1
-        else:
-            keyed.append(((group, b["column"], b["bbox"][1]), b))
+    cy = lambda b: (b["bbox"][1] + b["bbox"][3]) / 2
+    spanning = sorted((b for b in blocks if b["column"] == 0), key=cy)
+    keyed = [((2 * i + 1, 0, b["bbox"][1]), b) for i, b in enumerate(spanning)]       # between band i and band i+1
+    for b in blocks:
+        if b["column"] != 0:
+            band = sum(1 for s in spanning if cy(s) < cy(b))                         # spanning blocks above this one
+            keyed.append(((2 * band, b["column"], b["bbox"][1]), b))
     blocks[:] = [b for _, b in sorted(keyed, key=lambda k: k[0])]
     for col in {b["column"] for b in blocks}:
         items = sorted((y, i) for i, b in enumerate(blocks) if b["column"] == col for y in b["_ys"])
@@ -1293,6 +1577,12 @@ def add_links(doc, blocks):
     for n, b in enumerate(blocks, 1):
         b["seq"], b["id"] = n, f"{doc.doc_id}.b{n:06d}"
     by_id = {b["id"]: b for b in blocks}
+    by_region = {(b["page"], b["region_id"]): b["id"] for b in blocks if b["type"] == "group"}
+    for b in blocks:                                      # children of container regions -> 'parent'
+        if "_parent" in b:
+            pid = by_region.get((b["page"], b.pop("_parent")))
+            if pid:
+                b["parent"] = pid
     cur = None
     for b in blocks:
         if b["type"] in ("heading", "title"):
@@ -1323,8 +1613,8 @@ def add_links(doc, blocks):
         pb = [b for b in blocks if b["page"] == page]
         foot = [b for b in pb if b["type"] == "footnote"]
         for n in foot:
-            if n.get("marker") is None and last_fn is not None:
-                n["continues"] = last_fn["id"]
+            if n.get("marker") is None and last_fn is not None and page - last_fn["page"] <= 1:
+                n["continues"] = last_fn["id"]          # only the footnote of this or the previous page can continue
             else:
                 last_fn = n
         for b in pb:
@@ -1372,16 +1662,23 @@ def stage_structure(doc, profile):
         pg = read_json(p, doc)
         for r in pg["regions"]:
             r["label"] = norm_label(r["label"])               # older files may have 'page_header' etc.
+        pg["_removed"] = dedupe_lines(pg["regions"])          # lines read in two regions: keep the best one
+        pg["_edges"] = {r["id"]: region_edges(pg, r) for r in pg["regions"] if r.get("lines")}
         ocr_pages.append(pg)
+    styles = paragraph_styles(ocr_pages)                      # first-line indent or hanging indent, per page and label
     body = [l["stroke"] for pg in ocr_pages for r in pg["regions"] if r["label"] == "text"
-            for l in r.get("lines", []) if l["stroke"]]
+            for l in r.get("lines", []) if l["stroke"] and not l.get("dup")]
     body_stroke = med(body)                       # reference stroke thickness of ordinary text
     all_blocks, pages_info = [], []
     notes = {"on": False, "last": None}           # inside a notes section (after a 'Примечания' heading)?
     for pg in ocr_pages:
         blocks, slopes = [], []
         for reg in pg["regions"]:
-            label, lines = reg["label"], reg.get("lines", [])
+            label = reg["label"]
+            all_lines = reg.get("lines", [])
+            lines = [l for l in all_lines if not l.get("dup")]
+            if all_lines and not lines:
+                continue                                      # every line of the region was kept in another region
             btype = TYPE_MAP.get(label, "other")
             head = plain(" ".join(l["text"] for l in lines)).strip() if lines else ""
             if len(head) < 60 and NOTES_HEADING_RE.match(head) and label in ("section-header", "title", "text"):
@@ -1390,34 +1687,56 @@ def stage_structure(doc, profile):
                 notes.update(on=False, last=None)     # any other heading ends it
             if notes["on"] and lines and label in ("text", "list-item", "footnote"):
                 btype = "note"
-            edges = region_edges(pg, reg) if lines else None
-            if lines and btype == "note":
-                groups = split_notes(lines, notes)
-            elif lines and edges and btype in ("paragraph", "footnote"):
-                groups = split_paragraphs(lines, edges, btype == "footnote")
-            else:
-                groups = [lines]
+            edges = pg["_edges"].get(reg["id"])
+            style, uncertain = styles.get((pg["page"], label)), False
+            groups = []
+            for run in (line_runs(all_lines) if lines else [[]]):
+                if lines and btype == "note":
+                    groups += split_notes(run, notes)
+                elif lines and edges and btype in ("paragraph", "footnote"):
+                    groups += split_paragraphs(run, edges, style, btype == "footnote")
+                    uncertain |= style is None and any(
+                        is_indent(l["bbox"][0], edge_at(edges["left"], (l["bbox"][1] + l["bbox"][3]) / 2), edges["h"])
+                        for l in run[1:])
+                else:
+                    groups.append(run)
             if edges and label == "text" and len(lines) >= 6:
                 slopes.append(edges["left"][1])
             for g in groups:
                 b = build_block(pg, reg, btype, g, body_stroke, edges, cfg["low_conf_threshold"])
                 if btype == "other":
                     b["flags"].append("unknown_region_label")
+                if pg["_removed"].get(reg["id"]):
+                    b["flags"].append("duplicate_lines_removed")
+                if uncertain:
+                    b["flags"].append("paragraph_split_uncertain")
                 blocks.append(b)
+        blocks, n_edge = drop_edge_blocks(blocks, pg["width"], pg["height"])
+        link_containers(blocks)
+        retype_footers(blocks, pg["height"])
         infer_sups(blocks)
         two = order_and_number_lines(blocks, pg["width"])
-        pages_info.append({"page": pg["page"], "width": pg["width"], "height": pg["height"], "dpi": pg["dpi"],
-                           "two_columns": two, "regions": len(pg["regions"]),
-                           "skew_deg": pg.get("skew_deg"),
-                           "edge_slope": round(float(np.median(slopes)), 4) if slopes else None,
-                           "recovered_by_detector": pg.get("recovered_by_detector", 0),
-                           "added_by_geometry": pg.get("added_by_geometry", 0)})
+        info = {"page": pg["page"], "width": pg["width"], "height": pg["height"], "dpi": pg["dpi"],
+                "two_columns": two, "regions": len(pg["regions"]), "skew_deg": pg.get("skew_deg"),
+                "edge_slope": round(float(np.median(slopes)), 4) if slopes else None,
+                "recovered_by_detector": pg.get("recovered_by_detector", 0),
+                "added_by_geometry": pg.get("added_by_geometry", 0)}
+        if n_edge:
+            info["edge_artifacts_removed"] = n_edge
+        pages_info.append(info)
         all_blocks += blocks
     mark_front_matter(all_blocks)
     heading_levels(all_blocks)
     add_links(doc, all_blocks)
     qc = {}
-    if profile["toc"]["items"]:                           # the PDF outline is only a control
+    tilted = [p["page"] for p in pages_info if abs(p["skew_deg"] or 0) >= SKEW_WARN_DEG]
+    drift = [p["page"] for p in pages_info if abs(p["edge_slope"] or 0) >= EDGE_WARN]
+    if tilted or drift:                                       # only a noticeable tilt is reported
+        qc["geometry"] = {"tilted_pages": tilted, "edge_drift_pages": drift, "warnings": [
+            f"{what} on {len(pgs)} page(s): {pgs[:15]}" for what, pgs in
+            (("text lines tilted by more than %.1f deg" % SKEW_WARN_DEG, tilted),
+             ("margins drift (rotated or sheared scan)", drift)) if pgs]}
+    if profile["toc"]["items"]:                               # the PDF outline is only a control
         qc["outline_check"] = check_outline(all_blocks, profile["toc"]["items"])
         if not profile["toc"]["valid"]:
             qc["outline_check"]["warnings"].append("the outline itself looks doubtful (service entries, wrong order)")
@@ -1426,11 +1745,17 @@ def stage_structure(doc, profile):
         qc["contents_check"] = printed.pop("check")
     for b in all_blocks:
         b.pop("_ys", None)
+        b.pop("_parent", None)
         if not b["flags"]:
             b.pop("flags")
     flagged = sum(1 for b in all_blocks if b.get("flags"))
-    write_json(doc.final_path, {"pipeline_version": PIPELINE_VERSION, "profile": profile, "pages": pages_info,
-                                "qc": qc, "printed_contents": printed, "blocks": all_blocks}, doc)
+    write_json(doc.final_path, {"pipeline_version": PIPELINE_VERSION, 
+                                "profile": {k: v for k, v in profile.items() if k != "sample_pages"}, 
+                                "pages": pages_info,
+                                "qc": qc, 
+                                "printed_contents": printed, 
+                                "blocks": all_blocks}, 
+                                doc)
     doc.log(f"structure: {len(all_blocks)} blocks, {flagged} flagged for review -> {doc.final_path}")
     for key, chk in qc.items():
         for w in chk["warnings"]:
