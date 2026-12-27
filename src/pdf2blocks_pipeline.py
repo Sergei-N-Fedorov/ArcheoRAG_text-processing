@@ -121,21 +121,24 @@ def is_indent(x0, left, h):
     return INDENT_MIN * h < x0 - left < INDENT_MAX * h
 
 
-def robust_edge(ys, xs, side, h):
+def robust_edge(ys, xs, side, h, groups=None):
     """Left or right text margin as a straight line x = a + k*y (k = drift of the scan: rotation or shear).
     Theil-Sen slope (median of pairwise slopes, immune to indented / short lines); the intercept is the
     outermost LEVEL of line starts (12th / 88th percentile), not a median, so that hanging indents, where
     the flush lines may be a minority, still give the true margin; then one least-squares refinement on
     the lines that sit on that level. A slope below the dead zone (EDGE_DEAD, ~0.1 deg) is measurement
-    noise and is set to 0. Returns (a, k)."""
+    noise and is set to 0. groups: optional group number per line; slopes are taken only between lines
+    of the same group (body text vs footnotes), because a step between two groups (footnotes are indented
+    against the body text) is not a drift of the scan. Returns (a, k)."""
     ys, xs = np.asarray(ys, float), np.asarray(xs, float)
     pct = 12 if side == "left" else 88
     if len(xs) < 4:
         return float(np.percentile(xs, 10 if side == "left" else 90)), 0.0
     idx = np.linspace(0, len(xs) - 1, min(len(xs), 120)).astype(int)
     yf, xf = ys[idx], xs[idx]
+    gf = np.zeros(len(xs), int)[idx] if groups is None else np.asarray(groups)[idx]
     slopes = [(xf[j] - xf[i]) / (yf[j] - yf[i]) for i in range(len(yf)) for j in range(i + 1, len(yf))
-              if abs(yf[j] - yf[i]) > 3 * h]
+              if gf[i] == gf[j] and abs(yf[j] - yf[i]) > 3 * h]
     k = float(np.clip(np.median(slopes), -MAX_EDGE_SLOPE, MAX_EDGE_SLOPE)) if len(slopes) >= 3 else 0.0
     a = float(np.percentile(xs - k * ys, pct))
     near = np.abs(xs - (a + k * ys)) < 0.5 * h
@@ -275,8 +278,22 @@ def line_runs(lines):
 
 def parse_footnote_start(text):
     """Split a footnote/note into (marker, rest). Marker: a superscript or a leading number/symbol."""
-    m = re.match(r"^\s*<sup>(.*?)</sup>\s*", text) or re.match(r"^\s*(\d{1,3}|[*†‡])\s+", text)
+    m = (re.match(r"^\s*<sup>(.*?)</sup>\s*", text) or re.match(r"^\s*(\d{1,3}|[*†‡])\s+", text)
+         or re.match(r"^\s*(\d{1,2})(?=[A-ZА-ЯЁ«“\"(\[])", text))             # '1Иванов': mark glued to the text
     return (m.group(1).strip(), text[m.end():]) if m else (None, text)
+
+
+def is_continuation(prev, b):
+    """A footnote/note WITHOUT a marker continues the previous one only if it looks like a continuation:
+    no red line, and it starts in lowercase or the previous one broke off on a full line without a full stop.
+    Otherwise it is a new footnote whose mark was not read."""
+    if b.get("indent") is True:
+        return False
+    t = plain(b["text"]).lstrip()
+    if t[:1].islower():
+        return True
+    end = plain(prev["text"]).rstrip()
+    return bool(end) and end[-1] not in ".!?…»”\"" and prev.get("last_line_short") is False
 
 
 def split_notes(lines, state):
@@ -458,6 +475,77 @@ def link_containers(blocks):
     blocks[:] = [b for b in blocks if id(b) not in drop]
 
 
+def snap_regions_to_ink(regions, geo):
+    """Detector boxes sometimes cut through a text line (the last line of a paragraph is half outside, the first
+    letters of lines are clipped). The cut leaves a sliver of ink outside the region, which later turns into a thin
+    extra region and a lost or damaged line. If a box edge lies INSIDE ink and that ink ends within SNAP_MAX line
+    pitches, the edge is moved to the first white row/column. If no white row is found within that distance
+    (touching lines), nothing is changed. Returns the number of moved regions."""
+    ink, s, pitch = geo["ink"], geo["scale"], geo["pitch"]
+    h, w = ink.shape
+    maxe, moved = max(2, int(SNAP_MAX * pitch)), 0
+    for r in regions:
+        if r["label"] not in OCR_LABELS:
+            continue
+        x0, y0, x1, y1 = [int(round(v * s)) for v in r["bbox"]]
+        x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, w), min(y1, h)
+        if x1 - x0 < 3 or y1 - y0 < 3:
+            continue
+        old = (x0, y0, x1, y1)
+        if y1 < h and ink[y1 - 1, x0:x1].sum() > 1 and ink[y1, x0:x1].sum() > 1:                  # bottom edge
+            for k in range(1, maxe + 1):
+                if y1 + k >= h or ink[y1 + k, x0:x1].sum() <= 1:
+                    y1 = min(y1 + k, h)
+                    break
+        if y0 > 0 and ink[y0, x0:x1].sum() > 1 and ink[y0 - 1, x0:x1].sum() > 1:                  # top edge
+            for k in range(1, maxe + 1):
+                if y0 - k <= 0 or ink[y0 - k, x0:x1].sum() <= 1:
+                    y0 = max(y0 - k + 1, 0)
+                    break
+        if x1 < w and ink[y0:y1, x1 - 1].sum() > 1 and ink[y0:y1, x1].sum() > 1:                  # right edge
+            for k in range(1, maxe + 1):
+                if x1 + k >= w or ink[y0:y1, x1 + k].sum() <= 1:
+                    x1 = min(x1 + k, w)
+                    break
+        if x0 > 0 and ink[y0:y1, x0].sum() > 1 and ink[y0:y1, x0 - 1].sum() > 1:                  # left edge
+            for k in range(1, maxe + 1):
+                if x0 - k <= 0 or ink[y0:y1, x0 - k].sum() <= 1:
+                    x0 = max(x0 - k + 1, 0)
+                    break
+        if (x0, y0, x1, y1) != old:
+            r["bbox"] = [round(x0 / s, 1), round(y0 / s, 1), round(x1 / s, 1), round(y1 / s, 1)]
+            moved += 1
+    return moved
+
+
+def below_footnote_rule(box, rules, page_h, pitch):
+    """A text region in the lower part of the page that starts right under a short horizontal rule (the
+    separator of the footnote area) is a footnote block, whatever label the detector gave it."""
+    x0, y0, x1, y1 = box
+    if y0 < 0.35 * page_h:
+        return False
+    for rx0, ry0, rx1, ry1 in rules:
+        overlap = min(x1, rx1) - max(x0, rx0)
+        if overlap >= 0.5 * (rx1 - rx0) and -0.5 * pitch <= y0 - ry1 <= 2.5 * pitch:
+            return True
+    return False
+
+
+def drop_tiny_blocks(blocks, line_h):
+    """A text block lower than TINY_H of a line, with little or unreliable text, is a speck of ink (for
+    example the rest of a line cut by a region edge), not text."""
+    kept, n = [], 0
+    for b in blocks:
+        h = b["bbox"][3] - b["bbox"][1]
+        text_like = b["type"] not in ("group", "picture", "table", "formula", "other")
+        if text_like and line_h and h < TINY_H * line_h and \
+                (len(plain(b["text"]).strip()) < 12 or b.get("ocr_conf", 100) < 70):
+            n += 1
+        else:
+            kept.append(b)
+    return kept, n
+
+
 # ---- footers that are really footnotes -------------------------------------------------------
 def retype_footers(blocks, page_h):
     """A 'page footer' region that holds real text (several lines, a long text, a footnote marker) in the
@@ -476,6 +564,12 @@ def retype_footers(blocks, page_h):
 
 
 # ---- superscripts (stage 2 uses these constants) ----------------------------------
+ALWAYS_SUP = set("*†‡")    # in humanities texts these are (almost) always footnote marks, whatever their size
+XH_LETTERS = set("аезиклмнопстхчшыьэюяжгвacemnorsuvwxz")     # lowercase letters without ascenders/descenders
+XH_PER_EM, CAP_TO_XH = 0.47, 0.68   # rough: x-height ~ 0.47 em; x-height ~ 0.68 cap height (all-caps lines)
+SNAP_MAX = 0.5             # a region edge that cuts a text line is moved by at most 0.5 line pitch
+SKEW_MIN_TEXT = 0.08       # tilt is measured only on pages where text regions cover >= 8% of the page
+TINY_H = 0.5               # a block lower than half a line is a speck, not text
 SUP_H = 0.75               # superscript glyph: height < 75% of the line's tallest glyphs (p90)...
 SUP_RAISE = 0.15           # ...and raised above the baseline by > 15% of it
 
@@ -508,14 +602,16 @@ def heading_levels(blocks):
     styles (size cluster, caps, bold) are ranked from most to least prominent; rank = level (1 = top).
     Numbering ('1.2.3' -> 3) is stored separately; a disagreement is flagged for review."""
     heads = [b for b in blocks if b["type"] == "heading" and b["font_size_pt"]]
+    use_rel = bool(heads) and all(b.get("font_rel") for b in heads)       # relative to the body text of the page
+    size = lambda b: b["font_rel"] if use_rel else b["font_size_pt"]
     clusters = []
-    for s in sorted({b["font_size_pt"] for b in heads}, reverse=True):
+    for s in sorted({size(b) for b in heads}, reverse=True):
         if clusters and s >= clusters[-1][-1] * (1 - SIZE_TOL):
             clusters[-1].append(s)
         else:
             clusters.append([s])
     cid = {s: i for i, c in enumerate(clusters) for s in c}
-    style = lambda b: (cid[b["font_size_pt"]], not b["all_caps"], not b["bold"])
+    style = lambda b: (cid[size(b)], not b["all_caps"], not b["bold"])
     ranked = sorted({style(b) for b in heads})
     for b in heads:
         b["heading_level"] = ranked.index(style(b)) + 1
@@ -1215,6 +1311,7 @@ def stage_layout(doc, profile):
             skew = 0.0
         if abs(np.degrees(np.arctan(skew_spread))) < SKEW_DEAD_DEG:
             skew_spread = 0.0
+        n_snapped = snap_regions_to_ink(regions, geo)       # detector edges that cut a text line are moved to the ink
         recovered = added = 0
         if cfg["coverage_check"]:
             regions = resolve_overlaps(regions)                       # clean first, then check coverage
@@ -1238,11 +1335,15 @@ def stage_layout(doc, profile):
             if r["label"] in OCR_LABELS and r["ink_ratio"] < LITTLE_INK:
                 r["flags"].append("little_ink")
             r["bbox"] = [round(v, 1) for v in r["bbox"]]
+        text_area = sum(_area(r["bbox"]) for r in regions if r["label"] in OCR_LABELS)
+        if text_area < SKEW_MIN_TEXT * W * H:               # figures and captions only: the tilt cannot be measured
+            skew = skew_spread = 0.0
         write_json(out, {"page": p, "width": W, "height": H, "dpi": dpi, "line_pitch_px": round(geo["pitch"] / s, 1),
                          "skew_tan": round(skew, 5), "skew_deg": round(float(np.degrees(np.arctan(skew))), 2),
                          "skew_spread_deg": round(float(np.degrees(np.arctan(skew_spread))), 2),
                          "rules": [[round(v, 1) for v in r] for r in geo["rules"]], "regions": regions,
-                         "recovered_by_detector": recovered, "added_by_geometry": added}, doc)
+                         "recovered_by_detector": recovered, "added_by_geometry": added,
+                         "snapped_regions": n_snapped}, doc)
         doc.log(f"layout: page {p}: {len(regions)} regions (recovered {recovered}, own {added})")
 
 
@@ -1331,13 +1432,16 @@ def finish_line(syms, ink, off, dpi, skew=0.0):
     alpha = [i for i, s in enumerate(syms) if s[0].isalpha()] or list(range(len(syms)))
     heights = [tb[i][3] - tb[i][1] for i in alpha]
     ref_h = float(np.percentile(heights, 75))             # ~ascender height; scale for font size, stroke, indents
+    lower = [tb[i][3] - tb[i][1] for i, s_ in enumerate(syms) if s_[0] in XH_LETTERS]
+    caps = [tb[i][3] - tb[i][1] for i, s_ in enumerate(syms) if s_[0].isalpha() and s_[0].isupper()]
+    xh = float(np.median(lower)) if len(lower) >= 3 else (CAP_TO_XH * float(np.median(caps)) if len(caps) >= 3 else None)
     top_h = float(max(np.percentile(heights, 90), 1.3 * np.median(heights)))   # digit/capital height: reference for
                                                           # superscripts (Cyrillic lines often have no ascenders,
                                                           # so p75 is only the x-height; digits are ~1.4 x-height)
     base = med([tb[i][3] - tilt(tb[i]) for i in alpha])                         # baseline estimate
     text, in_sup = "", False
     for (ch, box, conf, new_word), g in zip(syms, tb):
-        is_sup = (ch in "⁰¹²³⁴⁵⁶⁷⁸⁹" or
+        is_sup = (ch in "⁰¹²³⁴⁵⁶⁷⁸⁹" or ch in ALWAYS_SUP or
                   (ch in SUP_CHARS and (g[3] - g[1]) < SUP_H * top_h and base - (g[3] - tilt(g)) > SUP_RAISE * top_h))
         ch = ch.translate(SUP_UNICODE)
         if in_sup and not is_sup:
@@ -1359,7 +1463,8 @@ def finish_line(syms, ink, off, dpi, skew=0.0):
         if len(syms) >= 12:
             slant = slant_of(region)                         # italic evidence
     return {"bbox": [l + off[0], t + off[1], r + off[0], b + off[1]], "text": text, "ref_h": round(ref_h, 1),
-            "size_pt": round(ref_h * 72 / dpi / 0.7, 1), "stroke": None if stroke is None else round(stroke, 3),
+            "size_pt": round((xh * 72 / dpi / XH_PER_EM) if xh else (ref_h * 72 / dpi / 0.7), 1),
+            "xh": None if xh is None else round(xh, 1), "stroke": None if stroke is None else round(stroke, 3),
             "slant": slant, "conf": round(float(np.mean([s[2] for s in syms])), 1)}
 
 
@@ -1463,17 +1568,25 @@ TYPE_MAP = {"title": "title", "section-header": "heading", "page-header": "heade
 
 def region_edges(pg, reg):
     """Left and right margin LINES (x = a + k*y) of the column the region belongs to, fitted over the
-    lines of all regions in that column. 'Same column' = horizontal overlap > 60% of the joint width, so
-    a full-width block (e.g. an abstract) is not mixed in. Left: regions with the same label. Right: the
-    same label plus body text, so a short footnote block still gets the real column width. The slope k
-    absorbs rotation and shear of the scan (see robust_edge)."""
+    lines of the regions in that column. The slope k absorbs rotation and shear of the scan (robust_edge).
+    Which regions belong to the column:
+      * text regions: horizontal overlap > 60% of the joint width (a full-width block such as an abstract
+        is not mixed into the margins of a single column);
+      * other labels (footnotes, captions, list items): regions of the same label and body text whose left
+        edge is within 15% of the page width of this one. These are often narrow (one short footnote), so
+        the overlap test would reject them. They share the margins of the body text of the column: a block
+        of one-line footnotes (all starting with a mark) has no flush line of its own to show the margin."""
+    W = pg["width"]
     l0, r0 = reg["bbox"][0], reg["bbox"][2]
-    ys, x0s, x1s, hs, by, bx1 = [], [], [], [], [], []
+    ys, x0s, x1s, hs, by, bx0, bx1 = [], [], [], [], [], [], []
     for o in pg["regions"]:
         if o["label"] not in (reg["label"], "text") or not o.get("lines"):
             continue
-        ov = min(r0, o["bbox"][2]) - max(l0, o["bbox"][0])
-        if ov / max(max(r0, o["bbox"][2]) - min(l0, o["bbox"][0]), 1) <= 0.6:
+        if reg["label"] == "text":
+            ov = min(r0, o["bbox"][2]) - max(l0, o["bbox"][0])
+            if ov / max(max(r0, o["bbox"][2]) - min(l0, o["bbox"][0]), 1) <= 0.6:
+                continue
+        elif abs(o["bbox"][0] - l0) > 0.15 * W:
             continue
         for l in o["lines"]:
             if l.get("dup"):
@@ -1482,11 +1595,13 @@ def region_edges(pg, reg):
             if o["label"] == reg["label"]:
                 ys.append(yc), x0s.append(l["bbox"][0]), x1s.append(l["bbox"][2]), hs.append(l["ref_h"])
             elif o["label"] == "text":
-                by.append(yc), bx1.append(l["bbox"][2])
+                by.append(yc), bx0.append(l["bbox"][0]), bx1.append(l["bbox"][2])
     if not ys:
         return None
     h = float(np.median(hs))
-    return {"left": robust_edge(ys, x0s, "left", h), "right": robust_edge(ys + by, x1s + bx1, "right", h), "h": h}
+    grp = [0] * len(ys) + [1] * len(by)                 # own lines / body-text lines: no slopes between the two groups
+    return {"left": robust_edge(ys + by, x0s + bx0, "left", h, grp),
+            "right": robust_edge(ys + by, x1s + bx1, "right", h, grp), "h": h}
 
 
 def join_lines(texts):
@@ -1497,7 +1612,7 @@ def join_lines(texts):
     return out
 
 
-def build_block(page, reg, btype, lines, body_stroke, edges, low_conf):
+def build_block(page, reg, btype, lines, body_stroke, edges, low_conf, body_xh=None):
     lines = [l for l in lines if l["text"].strip()]
     b = {"page": page["page"], "type": btype, "label": reg["label"], "region_id": reg["id"],
          "score": reg["score"], "bbox": reg["bbox"], "text": "", "font_size_pt": None, "bold": None,
@@ -1523,6 +1638,9 @@ def build_block(page, reg, btype, lines, body_stroke, edges, low_conf):
         b["last_line_fill"] = round(min((last["bbox"][2] - left) / max(right - left, 1), 1.0), 2)
         b["last_line_short"] = b["last_line_fill"] < SHORT_FILL
     b["font_size_pt"] = round(med([l["size_pt"] for l in lines]), 1)
+    xhs = [l["xh"] for l in lines if l.get("xh")]
+    if xhs and body_xh:                                    # size relative to the body text (robust to scan scale)
+        b["font_rel"] = round(float(np.median(xhs)) / body_xh, 2)
     stroke = med([l["stroke"] for l in lines])
     b["bold"] = bool(stroke and body_stroke and stroke > 1.25 * body_stroke)     # thicker than body text
     slants = [l["slant"] for l in lines if l["slant"] is not None]
@@ -1603,7 +1721,7 @@ def add_links(doc, blocks):
             if b.get("marker"):
                 cur_sec["entries"].setdefault(b["marker"], b["id"])
                 prev = b
-            elif prev is not None:
+            elif prev is not None and is_continuation(prev, b):
                 b["continues"] = prev["id"]
             else:
                 prev = b
@@ -1613,7 +1731,8 @@ def add_links(doc, blocks):
         pb = [b for b in blocks if b["page"] == page]
         foot = [b for b in pb if b["type"] == "footnote"]
         for n in foot:
-            if n.get("marker") is None and last_fn is not None and page - last_fn["page"] <= 1:
+            if n.get("marker") is None and last_fn is not None and page - last_fn["page"] <= 1 \
+                    and is_continuation(last_fn, n):
                 n["continues"] = last_fn["id"]          # only the footnote of this or the previous page can continue
             else:
                 last_fn = n
@@ -1669,10 +1788,16 @@ def stage_structure(doc, profile):
     body = [l["stroke"] for pg in ocr_pages for r in pg["regions"] if r["label"] == "text"
             for l in r.get("lines", []) if l["stroke"] and not l.get("dup")]
     body_stroke = med(body)                       # reference stroke thickness of ordinary text
+    doc_xh = med([l["xh"] for pg in ocr_pages for r in pg["regions"] if r["label"] == "text"
+                  for l in r.get("lines", []) if l.get("xh") and not l.get("dup")])    # x-height of the body text
     all_blocks, pages_info = [], []
     notes = {"on": False, "last": None}           # inside a notes section (after a 'Примечания' heading)?
     for pg in ocr_pages:
         blocks, slopes = [], []
+        page_xh = [l["xh"] for r in pg["regions"] if r["label"] == "text"
+                   for l in r.get("lines", []) if l.get("xh") and not l.get("dup")]
+        body_xh = med(page_xh) if len(page_xh) >= 6 else doc_xh        # sizes are relative to the body text of the page
+        rules, pitch = pg.get("rules", []), pg.get("line_pitch_px") or 40
         for reg in pg["regions"]:
             label = reg["label"]
             all_lines = reg.get("lines", [])
@@ -1680,6 +1805,9 @@ def stage_structure(doc, profile):
             if all_lines and not lines:
                 continue                                      # every line of the region was kept in another region
             btype = TYPE_MAP.get(label, "other")
+            retyped = False
+            if btype == "paragraph" and lines and below_footnote_rule(reg["bbox"], rules, pg["height"], pitch):
+                btype, retyped = "footnote", True              # starts under the footnote separator line
             head = plain(" ".join(l["text"] for l in lines)).strip() if lines else ""
             if len(head) < 60 and NOTES_HEADING_RE.match(head) and label in ("section-header", "title", "text"):
                 notes.update(on=True, last=None)      # a notes section starts
@@ -1695,7 +1823,7 @@ def stage_structure(doc, profile):
                     groups += split_notes(run, notes)
                 elif lines and edges and btype in ("paragraph", "footnote"):
                     groups += split_paragraphs(run, edges, style, btype == "footnote")
-                    uncertain |= style is None and any(
+                    uncertain |= btype == "paragraph" and style is None and any(
                         is_indent(l["bbox"][0], edge_at(edges["left"], (l["bbox"][1] + l["bbox"][3]) / 2), edges["h"])
                         for l in run[1:])
                 else:
@@ -1703,7 +1831,9 @@ def stage_structure(doc, profile):
             if edges and label == "text" and len(lines) >= 6:
                 slopes.append(edges["left"][1])
             for g in groups:
-                b = build_block(pg, reg, btype, g, body_stroke, edges, cfg["low_conf_threshold"])
+                b = build_block(pg, reg, btype, g, body_stroke, edges, cfg["low_conf_threshold"], body_xh)
+                if retyped:
+                    b["flags"].append("retyped_as_footnote_by_rule")
                 if btype == "other":
                     b["flags"].append("unknown_region_label")
                 if pg["_removed"].get(reg["id"]):
@@ -1712,6 +1842,8 @@ def stage_structure(doc, profile):
                     b["flags"].append("paragraph_split_uncertain")
                 blocks.append(b)
         blocks, n_edge = drop_edge_blocks(blocks, pg["width"], pg["height"])
+        line_h = med([l["ref_h"] for r in pg["regions"] for l in r.get("lines", []) if not l.get("dup")])
+        blocks, n_tiny = drop_tiny_blocks(blocks, line_h)
         link_containers(blocks)
         retype_footers(blocks, pg["height"])
         infer_sups(blocks)
@@ -1723,6 +1855,8 @@ def stage_structure(doc, profile):
                 "added_by_geometry": pg.get("added_by_geometry", 0)}
         if n_edge:
             info["edge_artifacts_removed"] = n_edge
+        if n_tiny:
+            info["tiny_blocks_removed"] = n_tiny
         pages_info.append(info)
         all_blocks += blocks
     mark_front_matter(all_blocks)
@@ -1750,12 +1884,11 @@ def stage_structure(doc, profile):
             b.pop("flags")
     flagged = sum(1 for b in all_blocks if b.get("flags"))
     write_json(doc.final_path, {"pipeline_version": PIPELINE_VERSION, 
-                                "profile": {k: v for k, v in profile.items() if k != "sample_pages"}, 
+                                "profile": {k: v for k, v in profile.items() if k != "sample_pages"},  
                                 "pages": pages_info,
                                 "qc": qc, 
                                 "printed_contents": printed, 
-                                "blocks": all_blocks}, 
-                                doc)
+                                "blocks": all_blocks}, doc)
     doc.log(f"structure: {len(all_blocks)} blocks, {flagged} flagged for review -> {doc.final_path}")
     for key, chk in qc.items():
         for w in chk["warnings"]:
