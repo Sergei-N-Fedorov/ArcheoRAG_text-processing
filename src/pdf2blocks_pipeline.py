@@ -32,7 +32,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageFilter
 
-PIPELINE_VERSION = "1.2"
+PIPELINE_VERSION = "1.3"
 
 # ============================================================================
 # 0. CONFIGURATION DEFAULTS (override in run_pipeline.py)
@@ -591,35 +591,13 @@ def infer_sups(blocks):
                     break
 
 
-# ---- headings: levels from formatting, control against outline and printed contents ---------
+# ---- headings: hierarchy from several kinds of evidence ---------------------------------------
 SIZE_TOL = 0.07            # font sizes within 7% count as the same size
 MATCH_MIN = 0.6            # minimal title similarity to match an outline/contents entry with a heading
+VOTE_TITLE = 0.85          # similarity at which a contents entry and a heading are surely the same line
+CONF_MIN = 0.6             # a heading whose level is confirmed by less than this share of the evidence is flagged
 HEAD_TYPES = ("heading", "title", "abstract_heading")
-
-
-def heading_levels(blocks):
-    """Level of every heading from its FORMATTING: font sizes are clustered (tolerance SIZE_TOL), then
-    styles (size cluster, caps, bold) are ranked from most to least prominent; rank = level (1 = top).
-    Numbering ('1.2.3' -> 3) is stored separately; a disagreement is flagged for review."""
-    heads = [b for b in blocks if b["type"] == "heading" and b["font_size_pt"]]
-    use_rel = bool(heads) and all(b.get("font_rel") for b in heads)       # relative to the body text of the page
-    size = lambda b: b["font_rel"] if use_rel else b["font_size_pt"]
-    clusters = []
-    for s in sorted({size(b) for b in heads}, reverse=True):
-        if clusters and s >= clusters[-1][-1] * (1 - SIZE_TOL):
-            clusters[-1].append(s)
-        else:
-            clusters.append([s])
-    cid = {s: i for i, c in enumerate(clusters) for s in c}
-    style = lambda b: (cid[size(b)], not b["all_caps"], not b["bold"])
-    ranked = sorted({style(b) for b in heads})
-    for b in heads:
-        b["heading_level"] = ranked.index(style(b)) + 1
-        m = re.match(r"^\s*(\d+(?:\.\d+)*)\.?\s", plain(b["text"]))
-        if m:
-            b["heading_level_by_numbering"] = m.group(1).count(".") + 1
-            if b["heading_level_by_numbering"] != b["heading_level"]:
-                b["flags"].append("heading_level_conflict")
+LEVEL_TYPES = ("heading", "title")                 # blocks that take part in the hierarchy
 
 
 def norm_title(t):
@@ -649,57 +627,472 @@ def best_heading(title, page, heads, page_tol):
     return (best, best_s) if best_s >= MATCH_MIN else (None, best_s)
 
 
-def check_outline(blocks, items):
-    """Control of the PDF outline (bookmarks) against the headings found on the pages. The outline is
-    NOT used to set levels; discrepancies become warnings and flags."""
-    heads = [b for b in blocks if b["type"] in HEAD_TYPES and b["text"]]
-    usable = [it for it in items if not it.get("suspicious") and it.get("page")]
-    matched, unmatched, pairs = 0, [], Counter()
-    for it in usable:
-        b, _ = best_heading(it["title"], it["page"], heads, 1)
-        if b is None:
-            unmatched.append(f"{it['title']} (p. {it['page']})")
+# ---- title pages (front matter) --------------------------------------------------------------
+FRONT_RE = re.compile(r"\bISBN\b|\bISSN\b|издательство|редакционная коллегия|редколлегия|ответственный редактор|"
+                      r"рецензент|тираж|утверждено|рекомендовано|печатается по|©|copyright|all rights reserved", re.I)
+SECTION_START_RE = re.compile(r"^\W*(введение|предисловие|от\s+редактор\w*|от\s+автор\w*|глава|часть|раздел|§|"
+                              r"introduction|preface|chapter|part)\b", re.I)
+FRONT_BODY_LINES = 10      # a page with at least this many lines of running text is a content page
+FRONT_MARKED_MAX = 25      # ...unless it carries imprint markers and is not full of text
+FRONT_SCAN_PAGES = 10
+
+
+def front_matter_pages(blocks, outline_pages):
+    """Title pages (cover, title page, imprint) give false headings: the title of the volume, authors,
+    editors, place and year. A page is front matter if it precedes the first CONTENT page. A content page
+    has running text (FRONT_BODY_LINES lines), or a heading listed in the PDF outline, or a heading that
+    starts a section ('Введение', 'Глава 1'...). Imprint markers (ISBN, 'издательство', 'ответственный
+    редактор'...) postpone the content start unless the page is full of text. If no content page is found
+    in the first FRONT_SCAN_PAGES pages nothing is treated as front matter. The one case that cannot be told
+    from a title page: a lone chapter-title page at the very start, without outline entry or section word."""
+    front = []
+    for p in sorted({b["page"] for b in blocks})[:FRONT_SCAN_PAGES]:
+        pb = [b for b in blocks if b["page"] == p]
+        body = sum(len(b.get("_ys", [])) for b in pb if b["type"] in ("paragraph", "abstract", "keywords", "list_item", "note"))
+        marked = bool(FRONT_RE.search(" ".join(plain(b["text"]) for b in pb)))
+        starts = p in outline_pages or any(SECTION_START_RE.match(plain(b["text"])) for b in pb if b["type"] in LEVEL_TYPES and b["text"])
+        if (body >= FRONT_BODY_LINES and (not marked or body >= FRONT_MARKED_MAX)) or (starts and not marked):
+            return set(front)
+        front.append(p)
+    return set()
+
+
+def mark_title_pages(blocks, front):
+    for b in blocks:
+        if b["page"] in front and b["type"] in HEAD_TYPES:
+            b["type"] = "front_matter"
+            b["flags"].append("front_matter_heading")
+
+
+# ---- consecutive headings: one heading in several blocks, author lines, titles that are names ----------
+LABEL_ONLY_RE = re.compile(r"^\W*(глава|часть|раздел|книга|отдел|chapter|part|section|§)\s*[0-9IVXLCDMivxlcdm]+\W*$", re.I)
+NUM_RE = re.compile(r"^\s*(\d+(?:\.\d+)*)\.?\s")       # arabic numbers only: Roman numerals are misread on bad scans
+RUN_GAP = 6.0              # headings closer than this many line heights belong to one title area (a 'run')
+MERGE_GAP = 2.5            # ...and are parts of one heading if closer than this (and look alike)
+SERVICE_WORDS = {"глава", "часть", "раздел", "книга", "отдел", "приложение", "таблица", "рис", "табл", "стр",
+                 "chapter", "part", "section", "table", "fig"}
+ROMAN_CONFUSABLE = set("ПИНШЧХУТГЦ")   # Cyrillic letters that OCR makes of the Roman numerals I, II, III, IV, X...
+NAME_TOKEN_RE = re.compile(r"[A-Za-zА-Яа-яЁё][A-Za-zА-Яа-яЁё\-]*[.,]?")
+INITIAL_RE = re.compile(r"[А-ЯЁA-Z][а-яёa-z]?")                                  # 'А', 'Ал', 'Юл'
+SURNAME_RE = re.compile(r"[А-ЯЁA-Z][а-яёa-zА-ЯЁA-Z]{2,}(?:-[А-ЯЁA-Z][а-яёa-zА-ЯЁA-Z]{2,})*")   # also Иванов-Петров, ИВАНОВ
+PATRONYMIC_RE = re.compile(r"(?:ович|евич|ьич|овна|евна|ична)$", re.I)
+
+
+def _name_tokens(text):
+    """Tokens of a possible person's name: (kind, raw, terminated, letters). kind: init / surname / sep."""
+    out = []
+    for raw in NAME_TOKEN_RE.findall(text.replace("&", " и ")):
+        w = raw.rstrip(".,")
+        term = raw != w
+        if w.lower() in ("и", "and"):
+            out.append(("sep", raw, term, w))
+        elif INITIAL_RE.fullmatch(w) and (term or len(w) == 1):      # 'А.', 'А' (lost dot); 'Ал.' needs its dot
+            out.append(("init", raw, term, w))
+        elif SURNAME_RE.fullmatch(w):
+            out.append(("surname", raw, term, w))
+        else:
+            return None
+    return out
+
+
+def parse_name(text):
+    """Is this line a person's name (or a list of names)? Accepted: initials + surname ('А. П. Иванов',
+    'Ал. Юл. Иванов-Петров'), surname + initials ('Иванов-Петров А. Б.'), first name + patronymic (+ surname).
+    A dot misread as a comma or lost in ONE initial is tolerated. NOT accepted: digits, service words ('Глава I.'),
+    a Latin initial before a Cyrillic surname ('I. Методы' is a Roman numeral), a single initial without
+    its dot, more than three initials. Returns None or {'strong', 'confusable'}: strong = every person has
+    two or more initials (or a full name with patronymic); confusable = a single initial that OCR makes
+    of a Roman numeral ('П. Методы' for 'II. Методы')."""
+    t = plain(text).strip(" *†‡\u00a0")
+    if not t or re.search(r"\d", t) or len(t) > 90:
+        return None
+    toks = _name_tokens(t)
+    if not toks or any(tok[3].lower() in SERVICE_WORDS for tok in toks):
+        return None
+    i, n, people = 0, len(toks), []
+    cyr = lambda s: bool(re.search("[А-Яа-яЁё]", s))
+    while i < n:
+        if toks[i][0] == "sep":
+            i += 1
+            continue
+        j = i
+        while j < n and toks[j][0] == "init" and j - i < 3:                    # initials + surname
+            j += 1
+        if j > i and j < n and toks[j][0] == "surname":
+            people.append((toks[i:j], toks[j]))
+            i = j + 1
+            continue
+        if toks[i][0] == "surname":
+            j = i + 1
+            while j < n and toks[j][0] == "init" and j - i - 1 < 3:            # surname + initials
+                j += 1
+            if j > i + 1:
+                people.append((toks[i + 1:j], toks[i]))
+                i = j
+                continue
+            if i + 1 < n and toks[i + 1][0] == "surname" and PATRONYMIC_RE.search(toks[i + 1][3]) and len(toks[i + 1][3]) > 5:
+                people.append(("full", toks[i]))                              # first name + patronymic (+ surname)
+                i += 2
+                if i < n and toks[i][0] == "surname" and not PATRONYMIC_RE.search(toks[i][3]):
+                    i += 1
+                continue
+        return None
+    if not people:
+        return None
+    strong, confusable = True, False
+    for p in people:
+        if p[0] == "full":
+            continue
+        inits, surname = p
+        if cyr(surname[3]) != all(cyr(x[3]) for x in inits):                  # script mismatch: Latin initial, Cyrillic surname
+            return None
+        if sum(1 for x in inits if x[2]) < max(len(inits) - 1, 1):            # at most one lost dot, at least one dot
+            return None
+        if len(inits) < 2:
+            strong = False
+            confusable |= inits[0][3] in ROMAN_CONFUSABLE
+    return {"strong": strong, "confusable": confusable}
+
+
+def _size(b):
+    return b.get("font_rel") or b.get("font_size_pt") or 1.0
+
+
+def _author_score(info, b, main):
+    """Evidence that a name-like line is an author line next to a title (needs >= 2): two or more initials
+    or a full name +2; italic +1; smaller than the title +1, bigger than the title -2; a single initial that
+    OCR makes of a Roman numeral -2."""
+    s = 2 if info["strong"] else 0
+    s += 1 if b.get("italic") else 0
+    if main is not None:
+        rb, rm = _size(b), _size(main)
+        s += 1 if rb < rm * (1 - SIZE_TOL) else (-2 if rb > rm * (1 + SIZE_TOL) else 0)
+    return s - 2 * info["confusable"]
+
+
+def merge_heading_runs(blocks, page_w=None):
+    """Heading blocks that follow each other without text between (a 'run': the title area of an article or
+    a chapter) are sorted out.
+    1. Parts of one heading are MERGED into one block: a label alone on its line ('Глава 3.') with the
+       following title, and a title wrapped into two regions (same look, small gap, the first not finished).
+       A line that looks like a name is never merged.
+    2. A name-like line next to a title is an author (type 'author', not a heading), whether it stands above or
+       below the title. Weak evidence (single initial, bigger than the title...) keeps it a heading.
+    3. A run in which EVERY block looks like a name: the heading cannot be missing while the name stays
+       (a title without name is possible, a name without title is not). One block: it is the heading (a
+       biography). Several: the title is the one that is not smaller than the others, not left-aligned while
+       another is centred, with the look of the titles found next to confirmed authors elsewhere in the
+       document, otherwise the last one; a choice made by default is flagged 'author_title_uncertain'.
+    page_w: {page: width} for the alignment test (optional)."""
+    runs, cur = [], []
+    for b in blocks:
+        ok = b["type"] in LEVEL_TYPES and b["text"]
+        if ok and cur and cur[-1]["page"] == b["page"]:
+            prev = cur[-1]
+            line_h = (prev["bbox"][3] - prev["bbox"][1]) / max(len(prev.get("_ys", [])), 1)
+            if b["bbox"][1] - prev["bbox"][3] <= RUN_GAP * line_h:
+                cur.append(b)
+                continue
+        if cur:
+            runs.append(cur)
+        cur = [b] if ok else []
+    if cur:
+        runs.append(cur)
+
+    drop, refs, pending = set(), [], []
+    for run in runs:
+        info = {id(b): parse_name(b["text"]) for b in run}
+        # 1. parts of one heading
+        i = 1
+        while i < len(run):
+            prev, b = run[i - 1], run[i]
+            if info.get(id(prev)) or info.get(id(b)):
+                i += 1
+                continue
+            line_h = (prev["bbox"][3] - prev["bbox"][1]) / max(len(prev.get("_ys", [])), 1)
+            ptext, btext = plain(prev["text"]).strip(), plain(b["text"]).strip()
+            same = bool(prev["bold"]) == bool(b["bold"]) and bool(prev["all_caps"]) == bool(b["all_caps"]) \
+                and abs(_size(prev) / _size(b) - 1) < SIZE_TOL
+            wrapped = same and not re.search(r"[.!?:]$", ptext) and not NUM_RE.match(btext)
+            if b["bbox"][1] - prev["bbox"][3] <= MERGE_GAP * line_h and (LABEL_ONLY_RE.match(ptext) or wrapped):
+                main = b if len(btext) >= len(ptext) else prev                   # the longer part gives the look
+                for k in ("font_size_pt", "font_rel", "bold", "italic", "all_caps"):
+                    if k in main:
+                        prev[k] = main[k]
+                prev["text"] = prev["text"].rstrip() + " " + b["text"].lstrip()
+                prev["bbox"] = [min(prev["bbox"][0], b["bbox"][0]), min(prev["bbox"][1], b["bbox"][1]),
+                                max(prev["bbox"][2], b["bbox"][2]), max(prev["bbox"][3], b["bbox"][3])]
+                prev["_ys"] = prev.get("_ys", []) + b.get("_ys", [])
+                prev["flags"] = sorted(set(prev["flags"]) | set(b["flags"]) | {"heading_merged"})
+                prev["merged_regions"] = prev.get("merged_regions", [prev["region_id"]]) + [b["region_id"]]
+                drop.add(id(b))
+                del run[i]
+                continue
+            i += 1
+        names = [b for b in run if info.get(id(b))]
+        others = [b for b in run if not info.get(id(b))]
+        if not names:
+            continue
+        if others:                                                       # 2. a title with author lines
+            main = max(others, key=_size)
+            confirmed = [b for b in names if _author_score(info[id(b)], b, main) >= 2]
+            for b in confirmed:
+                b["type"] = "author"
+                b["flags"].append("author_line")
+            if confirmed:
+                refs += others
+        elif len(names) >= 2:                                            # 3. only names: one of them is the title
+            pending.append(run)
+
+    refs = [r for r in refs if r["type"] in LEVEL_TYPES]
+    matches_ref = lambda b: any(bool(b["bold"]) == bool(r["bold"]) and bool(b["all_caps"]) == bool(r["all_caps"])
+                                and abs(_size(b) / _size(r) - 1) < SIZE_TOL for r in refs)
+    for run in pending:
+        page = run[0]["page"]
+        W = (page_w or {}).get(page)
+        body = [x for x in blocks if x["page"] == page and x["type"] in ("paragraph", "list_item", "abstract")]
+        left0 = float(np.median([x["bbox"][0] for x in body])) if body else None
+        is_left = lambda b: W and left0 is not None and abs(b["bbox"][0] - left0) <= 0.03 * W
+        is_centred = lambda b: W and not is_left(b) and abs((b["bbox"][0] + b["bbox"][2]) / 2 - W / 2) <= 0.06 * W
+        biggest = max(_size(b) for b in run)
+        ok = [b for b in run if _size(b) >= biggest * (1 - SIZE_TOL)]                      # not smaller than a name
+        aligned = [b for b in ok if not (is_left(b) and any(is_centred(o) for o in run if o is not b))]
+        ok = aligned or ok                                                  # the rules contradict each other: flagged below
+        by_look = [b for b in ok if matches_ref(b)]
+        title = (by_look or ok)[-1]                                                         # by default the last one
+        sure = (len(ok) == 1 or len(by_look) == 1) and bool(aligned)
+        for b in run:
+            if b is title:
+                if not sure:
+                    b["flags"].append("author_title_uncertain")
+            else:
+                b["type"] = "author"
+                b["flags"].append("author_line")
+                if not sure:
+                    b["flags"].append("author_title_uncertain")
+    return [b for b in blocks if id(b) not in drop]
+
+
+# ---- the hierarchy ---------------------------------------------------------------------------------
+def heading_categories(heads):
+    """Headings with (nearly) the same look form a category: (size cluster, ALL CAPS, bold). The size is
+    relative to the body text of the page when available (font_rel), so the scale of the scan does not matter."""
+    use_rel = all(h.get("font_rel") for h in heads)
+    size = (lambda h: h["font_rel"]) if use_rel else (lambda h: h["font_size_pt"])
+    clusters = []
+    for s in sorted({size(h) for h in heads}, reverse=True):
+        if clusters and s >= clusters[-1][-1] * (1 - SIZE_TOL):
+            clusters[-1].append(s)
+        else:
+            clusters.append([s])
+    cid = {s: i for i, c in enumerate(clusters) for s in c}
+    cats = {}
+    for h in heads:
+        h["_cat"] = (cid[size(h)], bool(h["all_caps"]), bool(h["bold"]))
+        cats.setdefault(h["_cat"], []).append(h)
+    return cats
+
+
+def format_levels(cats):
+    """Heuristic ranking: larger size above smaller, ALL CAPS above lower case, bold above regular
+    (unreliable: small capitals are often ABOVE larger lower-case headings, so it is only one witness)."""
+    ranked = sorted(cats, key=lambda c: (c[0], not c[1], not c[2]))
+    return {c: i + 1 for i, c in enumerate(ranked)}
+
+
+def order_levels(heads):
+    """Subordination from the ORDER of appearance: a category that is new when it appears is nested under
+    the previous one; a category seen before closes everything nested in it (a stack, like the outline
+    algorithm of HTML). Returns the level of every heading and the most common level of each category."""
+    stack, per = [], []
+    for h in heads:
+        c = h["_cat"]
+        if c in stack:
+            del stack[stack.index(c) + 1:]
+        else:
+            stack.append(c)
+        per.append(len(stack))
+    by_cat = {}
+    for h, lv in zip(heads, per):
+        by_cat.setdefault(h["_cat"], []).append(lv)
+    return per, {c: Counter(v).most_common(1)[0][0] for c, v in by_cat.items()}
+
+
+def numbering_levels(heads, base):
+    """Levels implied by arabic numbering ('1.', '1.1', '1.2', '2.'), counted from the last UNNUMBERED
+    heading: the first numbered heading of a series sits one level below it, '1.1' one below '1.', a
+    sibling ('1.2') on the level of '1.1'. An unnumbered heading ends the series. base = provisional
+    level of every heading (needed for the unnumbered anchors)."""
+    res, anchor, series = {}, 0, {}
+    for i, h in enumerate(heads):
+        m = NUM_RE.match(plain(h["text"]))
+        if not m:
+            anchor, series = base[i], {}
+            continue
+        d = m.group(1).count(".") + 1
+        lvl = series.get(d) or (series[d - 1] + 1 if d - 1 in series else anchor + 1)   # a series starts under the anchor
+        series = {k: v for k, v in series.items() if k <= d}
+        series[d] = lvl
+        res[i] = lvl
+    return res
+
+
+def concordance(final, src, cat):
+    """Share of the other categories whose order relative to this one is the same in the source as in the
+    final result (the scales of the sources differ, so levels are not compared directly)."""
+    if cat not in src:
+        return None
+    others = [d for d in final if d != cat and d in src]
+    if not others:
+        return 1.0
+    sg = lambda x: (x > 0) - (x < 0)
+    return sum(sg(final[cat] - final[d]) == sg(src[cat] - src[d]) for d in others) / len(others)
+
+
+def match_levels(entries, heads, key, page_tol):
+    """Attach the level of outline / contents entries to the headings they match (h['_abs'][key])."""
+    matched, unmatched = 0, []
+    for e in entries:
+        h, s = best_heading(e["title"], e.get("page"), heads, page_tol if e.get("page") is not None else 10 ** 6)
+        if h is None:
+            unmatched.append(f"{e['title']} (p. {e.get('page') or e.get('printed_page')})")
             continue
         matched += 1
-        b["toc_level"] = it["level"]
-        if b.get("heading_level"):
-            pairs[(b["heading_level"], it["level"])] += 1
-    mapping = {}
-    for (sl, tl), n in pairs.items():
-        mapping.setdefault(sl, {})[tl] = n
+        h.setdefault("_abs", {}).setdefault(key, e["level"])
+        e["_block"], e["match"] = h, round(s, 2)
+    return matched, unmatched
+
+
+def build_hierarchy(blocks, toc, contents):
+    """Level of every heading from all the evidence we have.
+    Absolute evidence (they say the level itself): the PDF outline, then the printed contents. If one of them
+    matches enough headings it is the PRIMARY source: matched headings take its level, the other headings get
+    the level of the category (same look) from the matched members of that category.
+    Without them the order of appearance gives the hierarchy.
+    The other witnesses (order, formatting, numbering, the detector's 'title' label) do not decide when a primary
+    source exists; they measure the CONFIDENCE: a heading whose level they contradict is flagged for review."""
+    qc = {}
+    heads = [b for b in blocks if b["type"] in LEVEL_TYPES and b["text"] and b.get("font_size_pt")]
+    for h in [h for h in heads if CONTENTS_RE.match(plain(h["text"]).strip())]:        # 'Оглавление' is not a section
+        h["heading_level"], h["heading_level_source"] = 1, "contents_heading"
+        heads.remove(h)
+    if not heads:
+        return qc
+    for h in heads:
+        h["_abs"] = {}
+    cats = heading_categories(heads)
+    fmt = format_levels(cats)
+    order_h, order_c = order_levels(heads)
+    detector = {c: 1 for c, hs in cats.items() if all(h["label"] == "title" for h in hs)}
     warnings = []
-    if usable and matched / len(usable) < 0.7:
-        warnings.append(f"only {matched} of {len(usable)} outline entries were found among the detected headings")
-    for sl, d in sorted(mapping.items()):
-        tot, (top_tl, top_n) = sum(d.values()), max(d.items(), key=lambda kv: kv[1])
-        if tot >= 3 and top_n / tot < 0.75:
-            warnings.append(f"headings of formatting level {sl} match several outline levels {d}: "
-                            f"formatting and outline disagree")
-        elif tot >= 3:
-            for b in blocks:
-                if b.get("toc_level") and b.get("heading_level") == sl and b["toc_level"] != top_tl:
-                    b["flags"].append("heading_level_differs_from_outline")
-    levels_fmt = len({b["heading_level"] for b in blocks if b.get("heading_level")})
-    levels_out = len({it["level"] for it in usable})
-    if levels_fmt and levels_out and levels_fmt != levels_out:
-        warnings.append(f"formatting gives {levels_fmt} heading levels, the outline has {levels_out}")
-    return {"entries": len(items), "usable": len(usable), "matched": matched, "unmatched": unmatched[:30],
-            "level_mapping": {str(k): v for k, v in mapping.items()}, "warnings": warnings}
+
+    # --- absolute evidence
+    items = [{"title": it["title"], "page": it["page"], "level": it["level"]}
+             for it in toc["items"] if not it.get("suspicious") and it.get("page")]
+    o_matched, o_unmatched = match_levels(items, heads, "outline", 1) if items else (0, [])
+    outline_ok = o_matched >= 3 and o_matched / len(items) >= 0.5
+    if items:
+        qc["outline_check"] = {"entries": len(toc["items"]), "usable": len(items), "matched": o_matched,
+                               "unmatched": o_unmatched[:30], "used": outline_ok, "warnings": []}
+        if not outline_ok:
+            qc["outline_check"]["warnings"].append(
+                f"outline not used: only {o_matched} of {len(items)} entries were found among the headings")
+        elif not toc["valid"]:
+            qc["outline_check"]["warnings"].append("the outline looks doubtful (service entries, wrong order), "
+                                                   "but most of its entries agree with the headings")
+    contents_ok = False
+    if contents:
+        c_matched, c_unmatched = bind_printed_contents(contents, blocks, heads)
+        contents_ok = c_matched >= 3 and c_matched / len(contents["entries"]) >= 0.5 and not contents.get("ignored")
+        qc["contents_check"] = {"entries": len(contents["entries"]), "matched": c_matched,
+                                "unmatched": c_unmatched[:30], "used": contents_ok,
+                                "warnings": contents.get("warnings", [])}
+    primary = "outline" if outline_ok else "contents" if contents_ok else None
+
+    # --- levels of the categories
+    final_c = {}
+    if primary:
+        for c, hs in cats.items():
+            lv = [h["_abs"][primary] for h in hs if primary in h["_abs"]]
+            if lv:
+                final_c[c] = Counter(lv).most_common(1)[0][0]
+        shifts = [final_c[c] - order_c[c] for c in final_c]
+        shift = int(round(float(np.median(shifts)))) if shifts else 0
+        for c in cats:                                       # categories without any matched member
+            final_c.setdefault(c, max(1, order_c[c] + shift))
+    else:
+        used = sorted(set(order_c.values()))                 # compress gaps
+        final_c = {c: used.index(v) + 1 for c, v in order_c.items()}
+    for h in heads:
+        lvl = h["_abs"].get(primary) if primary else None
+        h["heading_level"] = lvl if lvl else final_c[h["_cat"]]
+        h["heading_level_source"] = primary if lvl else (f"{primary}+look" if primary else "order")
+
+    # --- witnesses and confidence
+    base = [h["heading_level"] for h in heads]
+    num = numbering_levels(heads, base)
+    scores = {c: [] for c in cats}
+    for src in (order_c, fmt, detector):
+        for c in cats:
+            s = concordance(final_c, src, c)
+            if s is not None:
+                scores[c].append(s)
+    for i, h in enumerate(heads):
+        votes = {"order": order_c[h["_cat"]], "format": fmt[h["_cat"]]}
+        sc = list(scores[h["_cat"]])
+        for key, val in (("outline", h["_abs"].get("outline")), ("contents", h["_abs"].get("contents")),
+                         ("numbering", num.get(i))):
+            if val is not None and key != primary:           # the primary source is the answer, not a witness
+                votes[key] = val
+                sc.append(1.0 if val == h["heading_level"] else 0.0)
+        h["heading_confidence"] = round(sum(sc) / len(sc), 2) if sc else None
+        contradicted = any(votes.get(k) not in (None, h["heading_level"]) for k in ("outline", "contents", "numbering"))
+        if contradicted or (h["heading_confidence"] is not None and h["heading_confidence"] < CONF_MIN):
+            h["flags"].append("heading_level_uncertain")        # a concrete witness (outline, contents, numbering)
+            h["level_votes"] = votes                            # disagrees, or the evidence is mostly against
+        if h["_abs"].get("outline"):
+            h["toc_level"] = h["_abs"]["outline"]
+    levels = {}
+    for c, hs in cats.items():
+        levels[c] = {"level": final_c[c], "size_rel_cluster": c[0] + 1, "caps": c[1], "bold": c[2], "count": len(hs),
+                     "first_page": hs[0]["page"]}
+    fmt_scores = [concordance(final_c, fmt, c) for c in cats]
+    if len(cats) > 1 and np.mean([s for s in fmt_scores if s is not None]) < CONF_MIN:
+        warnings.append("formatting (size, caps, bold) and the order of the headings disagree: the hierarchy "
+                        "rests on the order of appearance (primary source: %s)" % (primary or "none"))
+    n_uncertain = sum(1 for h in heads if "heading_level_uncertain" in h["flags"])
+    qc["hierarchy"] = {"primary_source": primary, "headings": len(heads), "levels": max(final_c.values()),
+                       "uncertain": n_uncertain, "categories": sorted(levels.values(), key=lambda d: (d["level"], d["size_rel_cluster"])),
+                       "warnings": warnings}
+    for h in heads:
+        h.pop("_cat", None)
+        h.pop("_abs", None)
+    return qc
 
 
+# ---- the contents printed in the document -------------------------------------------------------
 CONTENTS_RE = re.compile(r"^\W*(оглавление|содержание|contents|table\s+of\s+contents)\W*$", re.I)
-ENTRY_RE = re.compile(r"^(?P<title>.*?\S)\s*(?P<lead>[.…·_\-–—]{2,})?\s*(?P<page>\d{1,4})\s*$")
+ENTRY_RE = re.compile(r"^(?P<title>.*?\S)\s*(?P<lead>[.…·_\-–—]{2,})?\s*(?P<page>\d{1,4}|[IVXLCivxlc]{1,7})\s*$")
 
 
-def parse_printed_contents(ocr_pages, blocks):
-    """The contents (оглавление) printed in the document: lines 'title ..... page'. Gives sections with
-    page ranges; entries are matched with the detected headings as a control. Printed page numbers are
-    converted to PDF pages with the offset measured on the page-number blocks."""
+def roman_to_int(s):
+    vals = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100}
+    s, total = s.lower(), 0
+    for a, nxt in zip(s, s[1:] + " "):
+        total += -vals[a] if nxt in vals and vals[nxt] > vals[a] else vals[a]
+    return total
+
+
+def read_printed_contents(ocr_pages):
+    """Entries 'title ..... page' of the printed contents (оглавление / содержание). Like a bookmark outline,
+    but read from the page: dot leaders removed, the page label split off (arabic, or roman after leaders),
+    wrapped entries joined until a line that carries a page label. Level hint: the indentation of the entry
+    (clusters of x0); if all entries have the same indentation, the depth of a dotted number ('2.1')."""
     start = None
     for i, pg in enumerate(ocr_pages):
         for r in pg["regions"]:
-            if r["label"] in ("section-header", "title", "text") and r.get("lines"):
-                t = plain(" ".join(l["text"] for l in r["lines"])).strip()
+            if r["label"] in ("section-header", "title", "text", "document-index") and r.get("lines"):
+                t = plain(" ".join(l["text"] for l in r["lines"] if not l.get("dup"))).strip()
                 if len(t) < 40 and CONTENTS_RE.match(t):
                     start = i
                     break
@@ -710,7 +1103,7 @@ def parse_printed_contents(ocr_pages, blocks):
     entries, pages = [], []
     for pg in ocr_pages[start:start + 8]:
         lines = [l for r in pg["regions"] if r["label"] not in ("page-header", "page-footer")
-                 for l in r.get("lines", [])]
+                 for l in r.get("lines", []) if not l.get("dup")]
         lines.sort(key=lambda l: (l["bbox"][1], l["bbox"][0]))
         if not lines:
             continue
@@ -719,12 +1112,15 @@ def parse_printed_contents(ocr_pages, blocks):
         for l in lines:
             t = plain(l["text"]).strip()
             m = ENTRY_RE.match(t)
-            if m and any(c.isalpha() for c in m["title"]) and not CONTENTS_RE.match(t) and \
-                    (m["lead"] or l["bbox"][2] >= right - 0.04 * pg["width"]):
-                found.append({"title": (pending + " " + m["title"]).strip(), "printed_page": int(m["page"]),
-                              "x0": l["bbox"][0], "h": l["ref_h"]})
-                pending = ""
-            elif not CONTENTS_RE.match(t):
+            if m and any(c.isalpha() for c in m["title"]) and not CONTENTS_RE.match(t):
+                roman = not m["page"].isdigit()
+                if not (roman and not m["lead"]) and (m["lead"] or l["bbox"][2] >= right - 0.04 * pg["width"]):
+                    found.append({"title": (pending + " " + m["title"]).strip(),
+                                  "printed_page": roman_to_int(m["page"]) if roman else int(m["page"]),
+                                  "roman": roman, "_x0": l["bbox"][0], "_h": l["ref_h"]})
+                    pending = ""
+                    continue
+            if not CONTENTS_RE.match(t):
                 pending = (pending + " " + t)[-200:] if len(t) < 120 else ""
         if len(found) < 3 and pg is not ocr_pages[start]:
             break                                           # the contents ended on the previous page
@@ -733,35 +1129,62 @@ def parse_printed_contents(ocr_pages, blocks):
             pages.append(pg["page"])
     if not entries:
         return None
-    offs = [b["page"] - int(re.sub(r"\D", "", b["text"])) for b in blocks
-            if b["type"] == "page_number" and re.sub(r"\D", "", b["text"])]
-    off = None
-    if offs:
-        o, cnt = Counter(offs).most_common(1)[0]
-        off = o if cnt / len(offs) >= 0.5 else None
-    tol = 0.8 * float(np.median([e["h"] for e in entries]))
+    tol = 0.8 * float(np.median([e["_h"] for e in entries]))
     xs = []
-    for x in sorted({round(e["x0"]) for e in entries}):          # indentation clusters -> level hint
+    for x in sorted({round(e["_x0"]) for e in entries}):
         if not xs or x - xs[-1] > tol:
             xs.append(x)
-    heads = [b for b in blocks if b["type"] in HEAD_TYPES and b["text"] and b["page"] not in pages]
-    unmatched = []
+    for e in entries:
+        m = NUM_RE.match(e["title"] + " ")
+        if len(xs) > 1:
+            e["level"] = 1 + max(j for j, x in enumerate(xs) if x <= e["_x0"] + tol)
+        else:
+            e["level"] = m.group(1).count(".") + 1 if m else 1       # one indentation: dotted numbers give the depth
+    arabic = [e["printed_page"] for e in entries if not e["roman"]]
+    growing = sum(b >= a for a, b in zip(arabic, arabic[1:])) / max(len(arabic) - 1, 1)
+    res = {"pages": pages, "entries": entries, "warnings": []}
+    if growing < 0.7:                                       # page numbers do not grow: an alphabetical index
+        res["ignored"] = True
+        res["warnings"].append("the list looks like an alphabetical index (page numbers do not grow): not used")
+    return res
+
+
+def bind_printed_contents(contents, blocks, heads):
+    """Tie the printed page labels to PDF pages. The offset (pdf page - printed page) is VOTED by the entries
+    whose title is practically identical with a detected heading, separately for arabic and roman labels;
+    without two agreeing votes the arabic offset is taken from the page-number blocks, and if that fails
+    the entries are matched without pages. Returns (matched, unmatched titles)."""
+    entries = contents["entries"]
+    outside = [h for h in heads if h["page"] not in contents["pages"]]
+    offsets = {}
+    for roman in (False, True):
+        votes = Counter(h["page"] - e["printed_page"] for e in entries if e["roman"] == roman
+                        for h in outside if title_similarity(e["title"], h["text"]) >= VOTE_TITLE)
+        if votes:
+            off, cnt = votes.most_common(1)[0]
+            if cnt >= 2 and cnt / sum(votes.values()) >= 0.5:
+                offsets[roman] = off
+    if False not in offsets:
+        offs = [b["page"] - int(re.sub(r"\D", "", b["text"])) for b in blocks
+                if b["type"] == "page_number" and re.sub(r"\D", "", b["text"])]
+        if offs:
+            off, cnt = Counter(offs).most_common(1)[0]
+            if cnt / len(offs) >= 0.5:
+                offsets[False] = off
+    if False not in offsets:
+        contents["warnings"].append("printed page numbers could not be tied to PDF pages: entries matched by title only")
     for i, e in enumerate(entries):
-        e["level_hint"] = 1 + max(j for j, x in enumerate(xs) if x <= e["x0"] + tol)
+        off = offsets.get(e["roman"])
         e["page"] = e["printed_page"] + off if off is not None else None
-        e["end_page"] = entries[i + 1]["printed_page"] + off if off is not None and i + 1 < len(entries) else None
-        b, s = best_heading(e["title"], e["page"], heads, 1 if off is not None else 10 ** 6)
-        e["block_id"], e["match"] = (b["id"], round(s, 2)) if b else (None, round(s, 2))
-        if not b:
-            unmatched.append(f"{e['title']} (p. {e['printed_page']})")
-        del e["x0"], e["h"]
-    warnings = []
-    if off is None:
-        warnings.append("printed page numbers could not be mapped to PDF pages (no reliable page-number blocks)")
+        nxt = entries[i + 1] if i + 1 < len(entries) else None
+        o2 = offsets.get(nxt["roman"]) if nxt else None
+        e["end_page"] = nxt["printed_page"] + o2 if nxt and o2 is not None else None
+    if contents.get("ignored"):
+        return 0, []
+    matched, unmatched = match_levels(entries, outside, "contents", 1)
     if unmatched and len(unmatched) / len(entries) > 0.3:
-        warnings.append(f"{len(unmatched)} of {len(entries)} contents entries were not found among the headings")
-    return {"pages": pages, "page_offset": off, "entries": entries,
-            "check": {"matched": len(entries) - len(unmatched), "unmatched": unmatched[:30], "warnings": warnings}}
+        contents["warnings"].append(f"{len(unmatched)} of {len(entries)} contents entries were not found among the headings")
+    return matched, unmatched
 
 
 # ---- abstract, keywords (stage 3) ---------------------------------------------------
@@ -1859,10 +2282,20 @@ def stage_structure(doc, profile):
             info["tiny_blocks_removed"] = n_tiny
         pages_info.append(info)
         all_blocks += blocks
-    mark_front_matter(all_blocks)
-    heading_levels(all_blocks)
+    mark_front_matter(all_blocks)                             # keywords and abstract
+    outline_pages = {it["page"] for it in profile["toc"]["items"] if it.get("page") and not it.get("suspicious")}
+    front = front_matter_pages(all_blocks, outline_pages)    # title pages: their 'headings' are not headings
+    mark_title_pages(all_blocks, front)
+    all_blocks[:] = merge_heading_runs(all_blocks, {p["page"]: p["width"] for p in pages_info})   # 'Глава 3' + title, wrapped titles, authors
+    contents = read_printed_contents(ocr_pages)              # the contents printed in the document
+    qc = build_hierarchy(all_blocks, profile["toc"], contents)       # levels, confidence, outline / contents checks
+    if front:
+        qc.setdefault("hierarchy", {"warnings": []})["front_matter_pages"] = sorted(front)
     add_links(doc, all_blocks)
-    qc = {}
+    for e in (contents or {}).get("entries", []):
+        blk = e.pop("_block", None)
+        e["block_id"] = blk["id"] if blk else None
+        e.pop("_x0", None), e.pop("_h", None)
     tilted = [p["page"] for p in pages_info if abs(p["skew_deg"] or 0) >= SKEW_WARN_DEG]
     drift = [p["page"] for p in pages_info if abs(p["edge_slope"] or 0) >= EDGE_WARN]
     if tilted or drift:                                       # only a noticeable tilt is reported
@@ -1870,25 +2303,18 @@ def stage_structure(doc, profile):
             f"{what} on {len(pgs)} page(s): {pgs[:15]}" for what, pgs in
             (("text lines tilted by more than %.1f deg" % SKEW_WARN_DEG, tilted),
              ("margins drift (rotated or sheared scan)", drift)) if pgs]}
-    if profile["toc"]["items"]:                               # the PDF outline is only a control
-        qc["outline_check"] = check_outline(all_blocks, profile["toc"]["items"])
-        if not profile["toc"]["valid"]:
-            qc["outline_check"]["warnings"].append("the outline itself looks doubtful (service entries, wrong order)")
-    printed = parse_printed_contents(ocr_pages, all_blocks)
+    printed = contents
     if printed:
-        qc["contents_check"] = printed.pop("check")
+        printed.pop("warnings", None)
+        printed.pop("ignored", None)
     for b in all_blocks:
         b.pop("_ys", None)
         b.pop("_parent", None)
         if not b["flags"]:
             b.pop("flags")
     flagged = sum(1 for b in all_blocks if b.get("flags"))
-    write_json(doc.final_path, {"pipeline_version": PIPELINE_VERSION, 
-                                "profile": {k: v for k, v in profile.items() if k != "sample_pages"},  
-                                "pages": pages_info,
-                                "qc": qc, 
-                                "printed_contents": printed, 
-                                "blocks": all_blocks}, doc)
+    write_json(doc.final_path, {"pipeline_version": PIPELINE_VERSION, "profile": profile, "pages": pages_info,
+                                "qc": qc, "printed_contents": printed, "blocks": all_blocks}, doc)
     doc.log(f"structure: {len(all_blocks)} blocks, {flagged} flagged for review -> {doc.final_path}")
     for key, chk in qc.items():
         for w in chk["warnings"]:

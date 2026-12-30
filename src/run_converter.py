@@ -9,10 +9,10 @@ CONFIG = {
     "outdir": None,                    # None = next to each json; or one common folder
     "modes": ("doc", "pages"),         # "doc" -> <name>.md, "pages" -> <name>.pages.md
     "naming": "doc_id",                # "doc_id" (unique) or "source" (original PDF name)
-    "front": False,                    # True = YAML header with document information
+    "front": True,                    # True = YAML header with document information
     "footnotes": "md",            # "details" (<details> blocks) or "md" ([^1] footnotes)
     "levels": "auto",                  # heading level source: "auto", "formatting", "numbering" or "outline"
-    "explain": False,                  # True = also write <name>.merge.log with every merge decision
+    "explain": True,                  # True = also write <name>.merge.log with every merge decision
 }
 
 if __name__ == "__main__":
