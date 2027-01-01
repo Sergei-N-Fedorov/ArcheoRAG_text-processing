@@ -30,7 +30,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageDraw, ImageFilter
 
 PIPELINE_VERSION = "1.3"
 
@@ -381,21 +381,37 @@ def drop_edge_blocks(blocks, W, H):
 
 
 # ---- duplicated text from overlapping / nested regions -----------------------------------
-DUP_OVERLAP = 0.6          # two lines of different regions overlapping by > 60% are the same printed line
+DUP_OVERLAP = 0.6          # two lines of different regions overlapping by > 60% of the smaller one are the same line
+FRAGMENT_H = 1.6           # a line 1.6 times higher than the line it overlaps is the real one, the other is a fragment
+CONF_DECISIVE = 10         # OCR confidences that differ by more than this decide between two similar lines
 SPECIFICITY = {"section-header": 3, "title": 3, "caption": 3, "footnote": 3, "page-header": 3, "page-footer": 3,
                "list-item": 2, "text": 1}
 
 
 def dedupe_lines(regions):
-    """A printed line may be recognised in two regions (a text region that contains a list item, a
-    heading inside a paragraph region...). Each line is kept only where it fits best: the more specific
-    label (heading, caption, footnote... beat plain text), then the higher detector score, then the better
-    OCR confidence. The loser's line is marked dup; the region around it falls apart into runs, so a
-    heading inside a text region splits that region into 'before' and 'after'.
-    Returns {region id: number of lines removed}."""
+    """The same printed line may be read in two regions (nested regions, regions that touch). Each line is
+    kept only once. Which of two overlapping lines wins:
+      1. a FRAGMENT loses: a line much lower than the other (the drooping end of a line of the neighbouring
+         region, a cut line, a speck read as text); the complete line wins whatever region it belongs to;
+      2. a clearly better OCR confidence (difference > CONF_DECISIVE);
+      3. the more specific label (heading, caption, footnote... beat plain text);
+      4. the higher detector score.
+    The loser's line is marked dup; the region around it falls apart into runs, so a heading inside a text
+    region splits that region into 'before' and 'after'. Returns {region id: number of lines removed}."""
     items = [(r, l) for r in regions for l in r.get("lines", [])]
     removed = Counter()
-    rank = lambda r, l: (SPECIFICITY.get(r["label"], 0), r["score"], l["conf"])
+    height = lambda l: max(l["bbox"][3] - l["bbox"][1], 1)
+
+    def keep_first(ri, li, rj, lj):
+        hi, hj = height(li), height(lj)
+        if hi >= FRAGMENT_H * hj:
+            return True
+        if hj >= FRAGMENT_H * hi:
+            return False
+        if abs(li["conf"] - lj["conf"]) > CONF_DECISIVE:
+            return li["conf"] > lj["conf"]
+        return (SPECIFICITY.get(ri["label"], 0), ri["score"]) >= (SPECIFICITY.get(rj["label"], 0), rj["score"])
+
     for i in range(len(items)):
         ri, li = items[i]
         for j in range(i + 1, len(items)):
@@ -405,7 +421,7 @@ def dedupe_lines(regions):
             small = max(min(_area(li["bbox"]), _area(lj["bbox"])), 1)
             if _inter(li["bbox"], lj["bbox"]) / small < DUP_OVERLAP:
                 continue
-            loser, owner = (lj, rj) if rank(ri, li) >= rank(rj, lj) else (li, ri)
+            loser, owner = (lj, rj) if keep_first(ri, li, rj, lj) else (li, ri)
             loser["dup"] = True
             removed[owner["id"]] += 1
     return removed
@@ -414,6 +430,39 @@ def dedupe_lines(regions):
 # ---- container regions: key-value-region, form, document-index -----------------------------
 CONTAINER_LABELS = {"key-value-region", "form", "document-index"}
 ROW_TYPES = ("paragraph", "list_item", "caption", "note")
+
+
+def container_is_two_columns(kids, g):
+    """Is the content of a container two COLUMNS of entries (an alphabetical index) or key/value RECORDS
+    (a name and its page numbers standing side by side)? Columns: the left and the right children are
+    about equally wide and look alike (the same share of letters among letters and digits), and they do
+    not pair up row by row (entries have different numbers of lines, some have no partner on the other side).
+    Records: the two sides differ in width or in kind (words | numbers), and every child has a partner."""
+    text = [k for k in kids if k["text"] and k["type"] in ROW_TYPES]
+    if len(text) < 4:
+        return False
+    mid = (g["bbox"][0] + g["bbox"][2]) / 2
+    cx = lambda k: (k["bbox"][0] + k["bbox"][2]) / 2
+    left, right = [k for k in text if cx(k) < mid], [k for k in text if cx(k) >= mid]
+    if len(left) < 2 or len(right) < 2:
+        return False
+    width = lambda ks: float(np.median([k["bbox"][2] - k["bbox"][0] for k in ks]))
+    if not 0.6 <= width(left) / max(width(right), 1) <= 1.67:
+        return False
+
+    def alpha(ks):
+        t = plain(" ".join(k["text"] for k in ks))
+        a, d = sum(c.isalpha() for c in t), sum(c.isdigit() for c in t)
+        return a / max(a + d, 1)
+
+    def paired(k, others):
+        h = k["bbox"][3] - k["bbox"][1]
+        return any(min(k["bbox"][3], o["bbox"][3]) - max(k["bbox"][1], o["bbox"][1]) >=
+                   0.5 * min(h, o["bbox"][3] - o["bbox"][1]) for o in others)
+
+    unpaired = (sum(not paired(k, right) for k in left) + sum(not paired(k, left) for k in right)) / len(text)
+    similar = abs(alpha(left) - alpha(right)) < 0.25
+    return (similar and (unpaired >= 0.1 or min(len(left), len(right)) >= 8)) or unpaired >= 0.25
 
 
 def link_containers(blocks):
@@ -446,6 +495,9 @@ def link_containers(blocks):
             g["flags"] = [f for f in g["flags"] if f != "region_overlap"]
     drop = set()
     for g in groups:
+        if container_is_two_columns(owned.get(id(g), []), g):
+            g["flags"].append("two_column_container")       # independent columns: no row merging; the page order
+            continue                                         # reads the left column first, then the right one
         rows = []
         for c in sorted(owned.get(id(g), []), key=lambda b: (b["bbox"][1], b["bbox"][0])):
             for row in rows:
@@ -547,6 +599,40 @@ def drop_tiny_blocks(blocks, line_h):
 
 
 # ---- footers that are really footnotes -------------------------------------------------------
+def nonstandard_format(b, edges):
+    """Why a block that the detector called plain text may not be main text (a running title, a caption, a
+    subtitle, a quotation, a note): its look differs from the body text. Reasons: italic, caps, bold, size
+    (relative to the body text of the page: below 0.9 or above 1.1); 'centred' is added by mark_centred.
+    Only a hint for review: the block keeps its type."""
+    diff = [name for name in ("italic", "all_caps", "bold") if b.get(name)]
+    rel = b.get("font_rel")
+    if rel and (rel < 0.9 or rel > 1.1):
+        diff.append("size")
+    return [("caps" if d == "all_caps" else d) for d in diff]
+
+
+def mark_centred(blocks):
+    """Centred plain text (a caption, a running title, a subtitle) is not main text. 'Centred' = equal free
+    space on both sides (each more than 6% of the column) measured against the margins of the BODY text of
+    the same column (paragraph blocks of three lines or more), not against the block's own region."""
+    for col in {b["column"] for b in blocks}:
+        body = [b for b in blocks if b["column"] == col and b["type"] == "paragraph" and len(b.get("_ys", [])) >= 3]
+        if not body:
+            continue
+        left = float(np.percentile([b["bbox"][0] for b in body], 10))
+        right = float(np.percentile([b["bbox"][2] for b in body], 90))
+        width, body_ids = max(right - left, 1), {id(b) for b in body}
+        for b in blocks:
+            if b["column"] != col or b["type"] != "paragraph" or id(b) in body_ids:
+                continue
+            gl, gr = b["bbox"][0] - left, right - b["bbox"][2]
+            if gl > 0.06 * width and gr > 0.06 * width and abs(gl - gr) <= 0.08 * width and \
+                    "centred" not in b.get("format_diff", []):
+                b.setdefault("format_diff", []).append("centred")
+                if "nonstandard_format" not in b["flags"]:
+                    b["flags"].append("nonstandard_format")
+
+
 def retype_footers(blocks, page_h):
     """A 'page footer' region that holds real text (several lines, a long text, a footnote marker) in the
     lower part of the page is a footnote that the detector took for a running footer. Left as it is, its
@@ -569,6 +655,7 @@ XH_LETTERS = set("аезиклмнопстхчшыьэюяжгвacemnorsuvwxz") 
 XH_PER_EM, CAP_TO_XH = 0.47, 0.68   # rough: x-height ~ 0.47 em; x-height ~ 0.68 cap height (all-caps lines)
 SNAP_MAX = 0.5             # a region edge that cuts a text line is moved by at most 0.5 line pitch
 SKEW_MIN_TEXT = 0.08       # tilt is measured only on pages where text regions cover >= 8% of the page
+CAPS_SHARE, CAPS_MIN_CHARS = 0.8, 10   # 'ALL CAPS' = 80% capital letters in text longer than 10 characters
 TINY_H = 0.5               # a block lower than half a line is a speck, not text
 SUP_H = 0.75               # superscript glyph: height < 75% of the line's tallest glyphs (p90)...
 SUP_RAISE = 0.15           # ...and raised above the baseline by > 15% of it
@@ -1891,14 +1978,22 @@ def finish_line(syms, ink, off, dpi, skew=0.0):
             "slant": slant, "conf": round(float(np.mean([s[2] for s in syms])), 1)}
 
 
-def ocr_region(api, img, bbox, dpi, pad, scale=1.0, skew=0.0):
+def ocr_region(api, img, bbox, dpi, pad, scale=1.0, skew=0.0, others=()):
     """OCR of one region. scale > 1 enlarges the crop before recognition (small print and small
-    superscripts are read much better at x-height >= ~25 px); all boxes are mapped back."""
+    superscripts are read much better at x-height >= ~25 px); all boxes are mapped back.
+    The padding around the region box protects letters at the edge, but where it falls inside a NEIGHBOURING
+    region it would bring that region's ink (the drooping end of its last line) into this crop: there it is
+    blanked. The region's own box is never touched. others = boxes of the other text regions of the page."""
     from tesserocr import RIL
-    l, t, r, b = [int(v) for v in bbox]
-    l, t = max(l - pad, 0), max(t - pad, 0)
-    r, b = min(r + pad, img.width), min(b + pad, img.height)
+    x0, y0, x1, y1 = [int(v) for v in bbox]
+    l, t = max(x0 - pad, 0), max(y0 - pad, 0)
+    r, b = min(x1 + pad, img.width), min(y1 + pad, img.height)
     crop = img.crop((l, t, r, b))
+    if pad and others:
+        draw = ImageDraw.Draw(crop)
+        for ox0, oy0, ox1, oy1 in others:
+            draw.rectangle([ox0 - l, oy0 - t, ox1 - l, oy1 - t], fill=255)
+        crop.paste(img.crop((x0, y0, x1, y1)), (x0 - l, y0 - t))
     ink = cv2.threshold(np.array(crop), 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU)[1]
     work = crop if scale == 1.0 else crop.resize((int(crop.width * scale), int(crop.height * scale)), Image.BICUBIC)
     api.SetImage(work)
@@ -1963,9 +2058,12 @@ def stage_ocr(doc, profile):
             scale, skew = ocr_scale_for(cfg, page), page.get("skew_tan", 0.0)
             for reg in page["regions"]:
                 reg["label"] = norm_label(reg["label"])          # layout files from older runs: 'page_header' etc.
+            boxes = [(o, tuple(int(v) for v in o["bbox"])) for o in page["regions"] if o["label"] in OCR_LABELS]
+            for reg in page["regions"]:
                 if reg["label"] in OCR_LABELS:
                     try:
-                        reg["lines"] = ocr_region(api, img, reg["bbox"], page["dpi"], cfg["ocr_pad"], scale, skew)
+                        reg["lines"] = ocr_region(api, img, reg["bbox"], page["dpi"], cfg["ocr_pad"], scale, skew,
+                                                  [bx for o, bx in boxes if o is not reg])
                     except RuntimeError as e:             # one bad region must not stop the document
                         doc.log(f"ocr: page {page['page']} region {reg['id']} failed: {e}")
                         reg["lines"] = []
@@ -2069,7 +2167,15 @@ def build_block(page, reg, btype, lines, body_stroke, edges, low_conf, body_xh=N
     slants = [l["slant"] for l in lines if l["slant"] is not None]
     b["italic"] = bool(slants and np.mean([s >= 0.2 for s in slants]) > 0.5)
     letters = [c for c in plain(b["text"]) if c.isalpha()]
-    b["all_caps"] = len(letters) >= 3 and all(c.isupper() for c in letters)
+    long_text = len(re.sub(r"\s", "", plain(b["text"]))) > CAPS_MIN_CHARS
+    upper = sum(c.isupper() for c in letters)
+    # short text: every letter is a capital; longer text may hold rare lower-case words (г., год, вып., и)
+    b["all_caps"] = len(letters) >= 3 and (upper >= CAPS_SHARE * len(letters) if long_text else upper == len(letters))
+    if btype == "paragraph":
+        diff = nonstandard_format(b, edges)
+        if diff:
+            b["format_diff"] = diff
+            b["flags"].append("nonstandard_format")
     b["ocr_conf"] = round(float(np.mean([l["conf"] for l in lines])), 1)
     if b["ocr_conf"] < low_conf:
         b["flags"].append("low_ocr_conf")
@@ -2094,10 +2200,11 @@ def order_and_number_lines(blocks, page_w):
     sorted by y, numbered from 1."""
     two_cols = column_of_blocks(blocks, page_w)
     cy = lambda b: (b["bbox"][1] + b["bbox"][3]) / 2
-    spanning = sorted((b for b in blocks if b["column"] == 0), key=cy)
+    spanning = sorted((b for b in blocks if b["column"] == 0 and b["type"] != "group"), key=cy)   # a container is empty: it
+                                                                                                     # does not cut the page into bands
     keyed = [((2 * i + 1, 0, b["bbox"][1]), b) for i, b in enumerate(spanning)]       # between band i and band i+1
     for b in blocks:
-        if b["column"] != 0:
+        if b["column"] != 0 or b["type"] == "group":
             band = sum(1 for s in spanning if cy(s) < cy(b))                         # spanning blocks above this one
             keyed.append(((2 * band, b["column"], b["bbox"][1]), b))
     blocks[:] = [b for _, b in sorted(keyed, key=lambda k: k[0])]
@@ -2271,6 +2378,7 @@ def stage_structure(doc, profile):
         retype_footers(blocks, pg["height"])
         infer_sups(blocks)
         two = order_and_number_lines(blocks, pg["width"])
+        mark_centred(blocks)
         info = {"page": pg["page"], "width": pg["width"], "height": pg["height"], "dpi": pg["dpi"],
                 "two_columns": two, "regions": len(pg["regions"]), "skew_deg": pg.get("skew_deg"),
                 "edge_slope": round(float(np.median(slopes)), 4) if slopes else None,
